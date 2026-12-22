@@ -1,7 +1,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28"/>
 
+    <!-- ① নতুন Application class — app singleton init এর জন্য জরুরি -->
     <application
+        android:name=".App"
         android:label="Nexus Stream"
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:hardwareAccelerated="true"
@@ -11,16 +16,17 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize">
+            android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
 
+        <!-- ② PlayerActivity এখন ExoPlayer-এর জন্য screenOrientation বদলানোর দরকার নেই -->
         <activity
             android:name=".PlayerActivity"
             android:screenOrientation="sensorLandscape"
-            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"/>
+            android:configChanges="orientation|screenSize|keyboardHidden"/>
     </application>
 </manifest>
