@@ -1,6 +1,5 @@
 package com.nexus.stream
 
-import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
@@ -17,11 +16,16 @@ class SearchAdapter : RecyclerView.Adapter<SearchAdapter.VH>() {
 
     override fun getItemCount() = items.size
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH =
-        VH(TextView(parent.context).apply { setPadding(24,24,24,24); textSize = 16f })
+        VH(TextView(parent.context).apply {
+            setPadding(24, 24, 24, 24)
+            textSize = 16f
+        })
+
     override fun onBindViewHolder(holder: VH, position: Int) {
         val it = items[position]
         holder.t.text = it.name
         holder.itemView.setOnClickListener { onClick?.invoke(it) }
     }
+
     class VH(val t: TextView) : RecyclerView.ViewHolder(t)
 }
