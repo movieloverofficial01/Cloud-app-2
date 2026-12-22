@@ -42,16 +42,16 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
 
         adapter.onClick = { item ->
-            lifecycleScope.launch {
-                val api = pm.allApis().firstOrNull { it.name == item.apiName }
-                    ?: pm.allApis().firstOrNull()
-                val load = api?.load(item) ?: return@launch
-                val first = load.links?.firstOrNull() ?: return@launch
-                startActivity(
-                    Intent(this@MainActivity, PlayerActivity::class.java)
-                        .putExtra("url", first.url)
-                )
-            }
+    lifecycleScope.launch {
+        val api = pm.allApis().firstOrNull { it.name == item.apiName }
+            ?: pm.allApis().firstOrNull()
+        val load = api?.load(item.url) ?: return@launch
+        val first = load.links?.firstOrNull() ?: return@launch
+        startActivity(
+            Intent(this@MainActivity, PlayerActivity::class.java)
+                .putExtra("url", first.url)
+        )
+    }
         }
     }
 
