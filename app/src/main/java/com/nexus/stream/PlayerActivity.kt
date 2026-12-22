@@ -18,12 +18,9 @@ class PlayerActivity : AppCompatActivity() {
         val url = intent.getStringExtra("url") ?: run { finish(); return }
         player = ExoPlayer.Builder(this).build()
 
-        val view = PlayerView(this).apply {
-            player = this@PlayerActivity.player
-        }
+        val view = PlayerView(this).apply { player = this@PlayerActivity.player }
         setContentView(view)
 
-        // ভিডিও URL
         player.setMediaItem(MediaItem.fromUri(url))
         player.prepare()
         player.seekTo(pos)
@@ -35,6 +32,9 @@ class PlayerActivity : AppCompatActivity() {
         pos = player.currentPosition
         player.pause()
     }
-    override fun onResume() { super.onResume() }
-    override fun onDestroy() { super.onDestroy(); player.release() }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        player.release()
+    }
 }
