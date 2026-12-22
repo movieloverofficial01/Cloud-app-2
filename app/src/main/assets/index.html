@@ -1,0 +1,90 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{margin:0;background:#000;color:#eee;font:15px sans-serif;padding:12px 12px 80px}
+h2{margin:14px 0 8px}input,select{width:100%;box-sizing:border-box;padding:14px;border:0;border-radius:24px;background:#161616;color:#eee;margin:6px 0}
+button{border:0;border-radius:10px;padding:10px 16px;background:#e8e9ee;color:#111;margin:4px 4px 4px 0}
+.g{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.c img{width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:10px;background:#222}
+.c{font-size:12px;overflow:hidden}.r{display:flex;gap:10px;align-items:center;padding:12px 0}.r div{flex:1;word-break:break-all}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:#111}nav button{flex:1;background:none;color:#aaa;margin:0;padding:18px 0;font-size:12px}nav .on{color:#4b5cff}
+</style><main id="m"></main><nav id="n"></nav>
+<script>
+const $=s=>document.querySelector(s),get=(k,d)=>JSON.parse(localStorage.getItem(k))??d,set=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const tabs={home:'হোম',search:'সার্চ',lib:'লাইব্রেরি',down:'ডাউনলোড',ext:'এক্সটেনশন'};
+let tab='home',items=[],open=false,seq=0;
+const json=async u=>{const r=await fetch(u);if(!r.ok)throw Error(r.status);return r.json()};
+const repos=()=>get('repos',[{url:'repo.json'}]);
+async function loadRepo(u){
+  if(u!=='repo.json')return json(u);
+  return {name:'ডিফল্ট (Internet Archive)',extensions:[{id:'films',name:'Classic Films',type:'archive',collection:'feature_films'},{id:'prelinger',name:'Prelinger Archives',type:'archive',collection:'prelinger'}]};
+}
+async function allExt(){
+  const out=[];
+  for(const r of repos())try{const d=await loadRepo(r.url);d.extensions.forEach(e=>out.push({...e,key:r.url+'#'+e.id,repo:d.name}))}catch(e){}
+  return out;
+}
+async function fetchItems(e,q){
+  if(e.type==='archive'){
+    const s=`collection:(${e.collection}) AND mediatype:movies`+(q?` AND title:(${q.replace(/[^\p{L}\p{M}\p{N} ]/gu,' ')})`:'');
+    const d=await json('https://archive.org/advancedsearch.php?q='+encodeURIComponent(s)+'&fl[]=identifier&fl[]=title&sort[]=downloads+desc&rows=30&output=json');
+    return d.response.docs.map(x=>({title:x.title,id:x.identifier,poster:'https://archive.org/services/img/'+x.identifier}));
+  }
+  const d=await json(e.url);
+  return d.items.filter(i=>!q||i.title.toLowerCase().includes(q.toLowerCase()));
+}
+async function links(i){
+  if(!i.id)return i.links;
+  const d=await json('https://archive.org/metadata/'+encodeURIComponent(i.id));
+  return d.files.filter(f=>/\.mp4$/i.test(f.name)).map(f=>({name:f.name,url:'https://archive.org/download/'+encodeURIComponent(i.id)+'/'+f.name.split('/').map(encodeURIComponent).join('/')}));
+}
+const grid=a=>(items=a,'<div class="g">'+a.map((i,n)=>`<div class="c" onclick="detail(items[${n}])"><img src="${esc(i.poster)}">${esc(i.title)}</div>`).join('')+'</div>');
+async function show(t){
+  tab=t;open=false;const my=++seq,m=$('#m');
+  $('#n').innerHTML=Object.entries(tabs).map(([k,v])=>`<button class="${k===t?'on':''}" onclick="show('${k}')">${v}</button>`).join('');
+  if(t==='down'){m.innerHTML='<h2>ডাউনলোড</h2><button onclick="App.openDownloads()">ডাউনলোড তালিকা খুলুন</button>';return}
+  if(t==='lib'){m.innerHTML='<h2>বুকমার্ক</h2>'+(grid(get('saved',[]))) ;return}
+  m.innerHTML='লোড হচ্ছে…';
+  if(t==='ext'){
+    let h='<h2>এক্সটেনশন</h2><input id="u" placeholder="Repository URL (https://…)"><button onclick="addRepo()">Add repository</button>';
+    for(const [n,r] of repos().entries()){
+      let name=r.url,c='লোড হয়নি';try{const d=await loadRepo(r.url);name=d.name;c=d.extensions.length+' টি এক্সটেনশন'}catch(e){}
+      h+=`<div class="r"><div><b>${esc(name)}</b><br>${esc(c)}</div><button onclick="delRepo(${n})">মুছুন</button></div>`;
+    }
+    if(my===seq)m.innerHTML=h;return;
+  }
+  const ex=await allExt();if(my!==seq)return;
+  if(!ex.length){m.innerHTML='আগে একটা repository যোগ করুন।';return}
+  const cur=ex.find(e=>e.key===get('cur'))||ex[0];
+  const sel=`<select onchange="set('cur',this.value);show(tab)">${ex.map(e=>`<option value="${esc(e.key)}" ${e===cur?'selected':''}>${esc(e.name)}</option>`).join('')}</select>`;
+  if(t==='search'){
+    m.innerHTML=sel+'<input id="q" type="search" placeholder="Search…"><div id="res"></div>';
+    $('#q').onchange=async ev=>{const k=++seq;$('#res').textContent='খোঁজা হচ্ছে…';let h;try{h=grid(await fetchItems(cur,ev.target.value.trim()))}catch(e){h='লোড করা যায়নি'}if(k===seq)$('#res').innerHTML=h};
+    return;
+  }
+  let list;try{list=await fetchItems(cur)}catch(e){list=null}
+  if(my!==seq)return;
+  const hist=get('hist',[]);
+  let h=sel;
+  if(hist.length)h+='<h2>Continue Watching</h2>'+hist.slice(0,3).map((x,n)=>`<div class="r"><div>${esc(x.title)}</div><button onclick="App.play(get('hist')[${n}].url)">▶ Play</button></div>`).join('');
+  m.innerHTML=h+'<h2>'+esc(cur.name)+'</h2>'+(list?grid(list):'লোড করা যায়নি, ইন্টারনেট চেক করুন');
+}
+let now,ls=[];
+async function detail(i){
+  open=true;now=i;const my=++seq,m=$('#m');m.innerHTML='লোড হচ্ছে…';
+  try{ls=await links(i)}catch(e){ls=[]}
+  if(my!==seq)return;
+  m.innerHTML=`<div class="c"><img src="${esc(i.poster)}" style="width:50%"></div><h2>${esc(i.title)}</h2><button onclick="mark()">＋ বুকমার্ক / সরান</button>`+
+  (ls.length?ls.map((l,n)=>`<div class="r"><div>${esc(l.name)}</div><button onclick="play(${n})">▶</button><button onclick="App.download(ls[${n}].url,now.title)">⬇</button></div>`).join(''):'<p>কোনো সোর্স পাওয়া যায়নি</p>');
+}
+function play(n){const url=ls[n].url;set('hist',[{title:now.title,url},...get('hist',[]).filter(x=>x.url!==url)].slice(0,20));App.play(url)}
+function mark(){const a=get('saved',[]),f=a.filter(x=>x.title!==now.title);set('saved',f.length<a.length?f:[now,...a]);alert(f.length<a.length?'সরানো হয়েছে':'সেভ হয়েছে')}
+async function addRepo(){
+  const u=$('#u').value.trim();
+  if(!u.startsWith('https://'))return alert('https:// দিয়ে শুরু হওয়া URL দিন');
+  try{const d=await json(u);if(!Array.isArray(d.extensions))throw 0}catch(e){return alert('সঠিক repository নয়')}
+  set('repos',[...repos().filter(r=>r.url!==u),{url:u}]);show('ext');
+}
+function delRepo(n){const r=repos();r.splice(n,1);set('repos',r);show('ext')}
+function back(){if(open){show(tab);return true}if(tab!=='home'){show('home');return true}return false}
+show('home');
+</script>
