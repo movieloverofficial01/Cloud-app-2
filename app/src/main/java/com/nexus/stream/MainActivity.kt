@@ -42,16 +42,43 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
 
         adapter.onClick = { item ->
-    lifecycleScope.launch {
-        val api = pm.allApis().firstOrNull { it.name == item.apiName }
-            ?: pm.allApis().firstOrNull()
-        val load = api?.load(item.url) ?: return@launch
-        val first = load.links?.firstOrNull() ?: return@launch
-        startActivity(
-            Intent(this@MainActivity, PlayerActivity::class.java)
-                .putExtra("url", first.url)
-        )
-    }
+            lifecycleScope.launch {
+                val api = pm.allApis().firstOrNull { it.name == item.apiName }
+                    ?: pm.allApis().firstOrNull()
+                    ?: run {
+                        status.text = "No API available"
+                        return@launch
+                    }
+
+                status.text = "Loading links for ${item.name}…"
+                var launched = false
+
+                runCatching {
+                    api.loadLinks(item.url, false, {}) { link ->
+                        val videoUrl = link.url
+                        if (!launched && !videoUrl.isNullOrBlank()) {
+                            launched = true
+                            runOnUiThread {
+                                status.text = "Playing ${link.name}"
+                                startActivity(
+                                    Intent(this@MainActivity, PlayerActivity::class.java)
+                                        .putExtra("url", videoUrl)
+                                )
+                            }
+                        }
+                    }
+                }.onFailure {
+                    runOnUiThread {
+                        status.text = "Failed to load links: ${it.message}"
+                    }
+                }
+
+                if (!launched) {
+                    runOnUiThread {
+                        status.text = "No playable link found"
+                    }
+                }
+            }
         }
     }
 
@@ -59,7 +86,7 @@ class MainActivity : AppCompatActivity() {
         status.text = "Searching…"
         adapter.clear()
         lifecycleScope.launch {
-            val results = pm.searchAll(q)
+            val results = runCatching { pm.searchAll(q) }.getOrDefault(emptyList())
             adapter.setAll(results)
             status.text = "Found ${results.size}"
         }
