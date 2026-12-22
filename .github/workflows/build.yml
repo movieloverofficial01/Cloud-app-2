@@ -18,13 +18,12 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android API 37
+      - name: Accept Android Licenses and Install API 37
         run: |
-          sdkmanager "platforms;android-37"
-          yes | sdkmanager --licenses || true
+          SDKMANAGER=$(command -v sdkmanager || find $ANDROID_HOME /usr/local/lib/android/sdk -name sdkmanager | head -n 1)
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-37" || "$SDKMANAGER" --channel=1 "platforms;android-37"
 
       - name: Setup Gradle 8.13
         uses: gradle/actions/setup-gradle@v3
