@@ -16,19 +16,17 @@ import org.json.JSONObject
 import java.io.File
 
 class PluginManager(private val ctx: Context) {
-
     private val http = OkHttpClient()
-    private val loadedPlugins = mutableMapOf<String, Plugin>()
+    private val plugins = mutableMapOf<String, Plugin>()
     private val mainApis = mutableListOf<MainAPI>()
 
     fun apiCount() = mainApis.size
     fun allApis(): List<MainAPI> = mainApis
 
-    /** CloudStream repo.json -> pluginLists -> plugin json -> jar -> Plugin instance */
     suspend fun loadRepo(repoUrl: String) = withContext(Dispatchers.IO) {
         runCatching {
-            val repoJson = http.get(repoUrl) ?: return@withContext
-            val obj = JSONObject(repoJson)
+            val body = http.get(repoUrl) ?: return@withContext
+            val obj = JSONObject(body)
             val lists = obj.optJSONArray("pluginLists") ?: return@withContext
             for (i in 0 until lists.length()) {
                 loadPluginList(lists.getString(i))
@@ -42,37 +40,29 @@ class PluginManager(private val ctx: Context) {
             val arr = JSONArray(body)
             for (i in 0 until arr.length()) {
                 val p = arr.getJSONObject(i)
-                val jarUrl = p.getString("url")
-                val internalName = p.getString("internalName")
-                val displayName = p.optString("name", internalName)
-                loadPlugin(jarUrl, internalName, displayName)
+                loadPlugin(
+                    jarUrl = p.getString("url"),
+                    internalName = p.getString("internalName"),
+                    displayName = p.optString("name", p.getString("internalName"))
+                )
             }
         }
     }
 
     private fun loadPlugin(jarUrl: String, internalName: String, displayName: String) {
         runCatching {
-            if (loadedPlugins.containsKey(displayName)) return
+            if (plugins.containsKey(displayName)) return
             val dir = File(ctx.filesDir, "plugins").apply { mkdirs() }
-            val jar = File(dir, "$displayName.jar")
+            val jar = File(dir, displayName.replace(Regex("[^a-zA-Z0-9]"), "_") + ".jar")
             if (!jar.exists()) {
                 val bytes = http.getBytes(jarUrl) ?: return
                 jar.writeBytes(bytes)
             }
-            val loader = DexClassLoader(
-                jar.absolutePath,
-                dir.absolutePath,
-                null,
-                ctx.classLoader
-            )
+            val loader = DexClassLoader(jar.absolutePath, dir.absolutePath, null, ctx.classLoader)
             val clazz = loader.loadClass(internalName)
             val plugin = clazz.getDeclaredConstructor().newInstance() as Plugin
-
-            // ① Plugin.load(context) — এটাই MainAPI register করে
             plugin.load(ctx)
-
-            // ② Plugin.mainApis — register হওয়া API গুলো পাওয়া
-            loadedPlugins[displayName] = plugin
+            plugins[displayName] = plugin
             plugin.mainApis?.let { mainApis.addAll(it) }
         }
     }
