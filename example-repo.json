@@ -1,0 +1,4 @@
+{ "name": "আমার Repository",
+  "extensions": [
+    { "id": "mine", "name": "আমার মুভি", "type": "list", "url": "https://raw.githubusercontent.com/USER/REPO/main/example-movies.json" },
+    { "id": "classic", "name": "Classic Films", "type": "archive", "collection": "feature_films" } ] }
