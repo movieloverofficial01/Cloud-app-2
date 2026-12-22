@@ -21,7 +21,7 @@ public class PlayerActivity extends Activity {
     c.setAnchorView(f); v.setMediaController(c);
     v.setOnPreparedListener(m -> { v.seekTo(pos); v.start(); });
     v.setOnCompletionListener(m -> { pos = 0; p.edit().remove(url).apply(); finish(); });
-    v.setOnErrorListener((m, a, e) -> { Toast.makeText(this, "ভিডিও চালানো যায়নি", Toast.LENGTH_LONG).show(); finish(); return true; });
+    v.setOnErrorListener((m, a, e) -> { Toast.makeText(this, "Could not play video", Toast.LENGTH_LONG).show(); finish(); return true; });
     v.setVideoPath(url);
   }
   @Override protected void onPause() {
