@@ -393,4 +393,367 @@ class MainActivity : AppCompatActivity() {
             col.addView(TextView(this).apply {
                 text = p.description
                 setTextColor(Color.parseColor("#888888"))
-                textSize
+                textSize = 12f
+            })
+        }
+        row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+
+        val downloaded = pm.isDownloaded(p)
+        row.addView(TextView(this).apply {
+            text = if (downloaded) "🗑" else "⬇"
+            textSize = 24f
+            setTextColor(Color.WHITE)
+            setPadding(dp(12), dp(8), dp(8), dp(8))
+            setOnClickListener {
+                if (pm.isDownloaded(p)) {
+                    pm.deletePlugin(p)
+                    render()
+                } else {
+                    statusText = "Downloading ${p.name}..."
+                    render()
+                    lifecycleScope.launch {
+                        val ok = pm.downloadAndLoad(p)
+                        statusText = if (ok) "Installed: ${p.name} (APIs: ${pm.apiCount()})" else "Failed: ${p.name}"
+                        render()
+                    }
+                }
+            }
+        })
+        return row
+    }
+
+    private fun languageFlag(lang: String): String = when (lang.lowercase()) {
+        "hi", "ta", "te", "ml", "kn" -> "🇮🇳"
+        "bn" -> "🇧🇩"
+        "en" -> "🇬🇧"
+        "ja" -> "🇯🇵"
+        "ko" -> "🇰🇷"
+        "es" -> "🇪🇸"
+        "fr" -> "🇫🇷"
+        else -> "🌐"
+    }
+
+    private fun showAddRepoDialog() {
+        val input = EditText(this).apply {
+            hint = "https://raw.githubusercontent.com/.../repo.json"
+            setHintTextColor(Color.GRAY)
+            setTextColor(Color.WHITE)
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Add repository")
+            .setView(input)
+            .setPositiveButton("Add") { _, _ ->
+                val u = input.text.toString().trim()
+                if (u.isNotEmpty()) {
+                    statusText = "Adding repo..."
+                    render()
+                    lifecycleScope.launch {
+                        val ok = pm.addRepo(u)
+                        statusText = if (ok) "Repo added" else "Failed to add repo"
+                        render()
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun renderHomeTab() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+        box.addView(TextView(this).apply {
+            text = "Nexus Stream"
+            setTextColor(Color.WHITE)
+            textSize = 24f
+            setTypeface(null, Typeface.BOLD)
+        })
+        box.addView(TextView(this).apply {
+            text = "Installed APIs: ${pm.apiCount()} ${if (pm.apiNames().isNotEmpty()) "-> " + pm.apiNames().joinToString(", ") else ""}"
+            setTextColor(Color.parseColor("#7CFC00"))
+            setPadding(0, dp(12), 0, dp(12))
+        })
+        box.addView(Button(this).apply {
+            text = "Go to Extensions"
+            setOnClickListener { currentTab = "ext"; render() }
+        })
+        box.addView(Button(this).apply {
+            text = "Go to Search"
+            setOnClickListener { currentTab = "search"; render() }
+        })
+        contentContainer.addView(box)
+    }
+
+    private fun renderSearchTab() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+
+        val apiStatus = TextView(this).apply {
+            val names = pm.apiNames()
+            text = if (names.isEmpty())
+                "⚠ APIs: 0 — আগে Extensions থেকে Movie প্লাগিন Download করুন"
+            else
+                "✅ APIs (${names.size}): ${names.joinToString(", ")}"
+            setTextColor(if (names.isEmpty()) Color.parseColor("#FF5555") else Color.parseColor("#7CFC00"))
+            textSize = 12f
+            setPadding(dp(4), 0, dp(4), dp(8))
+        }
+        box.addView(apiStatus)
+
+        val searchRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val searchBox = EditText(this).apply {
+            hint = "Search movie..."
+            setHintTextColor(Color.GRAY)
+            setTextColor(Color.WHITE)
+            setSingleLine(true)
+        }
+        val searchBtn = Button(this).apply {
+            text = "Search"
+            setOnClickListener {
+                val q = searchBox.text.toString().trim()
+                if (q.isNotEmpty()) doSearch(q)
+            }
+        }
+        searchRow.addView(searchBox, LinearLayout.LayoutParams(0, -2, 1f))
+        searchRow.addView(searchBtn)
+        box.addView(searchRow)
+
+        val rv = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@MainActivity)
+            adapter = searchAdapter
+            setBackgroundColor(Color.parseColor("#141414"))
+        }
+        box.addView(rv, LinearLayout.LayoutParams(-1, 0, 1f))
+        contentContainer.addView(box)
+    }
+
+    private fun renderDownloadsTab() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+        box.addView(TextView(this).apply {
+            text = "Downloads"
+            setTextColor(Color.WHITE)
+            textSize = 22f
+        })
+        box.addView(Button(this).apply {
+            text = "Open Android Downloads"
+            setOnClickListener {
+                try {
+                    startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS))
+                } catch (_: Throwable) {}
+            }
+        })
+        contentContainer.addView(box)
+    }
+
+    private fun renderSimpleTab(title: String, desc: String) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+        box.addView(TextView(this).apply {
+            text = title
+            setTextColor(Color.WHITE)
+            textSize = 22f
+        })
+        box.addView(TextView(this).apply {
+            text = desc
+            setTextColor(Color.GRAY)
+            setPadding(0, dp(12), 0, 0)
+        })
+        contentContainer.addView(box)
+    }
+
+    private fun doSearch(q: String) {
+        searchAdapter.clear()
+        val count = pm.apiCount()
+        if (count == 0) {
+            Toast.makeText(this, "API লোড নেই! আগে Extensions → Movie থেকে প্লাগিন Download করুন", Toast.LENGTH_LONG).show()
+            render()
+            return
+        }
+        Toast.makeText(this, "Searching $count APIs...", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val results = withContext(Dispatchers.IO) { pm.searchAll(q) }
+            searchAdapter.setAll(results)
+            if (results.isEmpty()) {
+                val errs = pm.errors().takeLast(3).joinToString("\n")
+                Toast.makeText(
+                    this@MainActivity,
+                    if (errs.isNotBlank()) "ফলাফল নেই। Error:\n$errs" else "ফলাফল নেই (সাইটে '$q' পাওয়া যায়নি)",
+                    Toast.LENGTH_LONG
+                ).show()
+                render()
+            }
+        }
+    }
+
+    private fun getProp(obj: Any, vararg names: String): Any? {
+        for (name in names) {
+            try {
+                val m = obj.javaClass.methods.firstOrNull { it.name.equals(name, true) && it.parameterCount == 0 }
+                if (m != null) {
+                    m.isAccessible = true
+                    return m.invoke(obj)
+                }
+            } catch (_: Throwable) {}
+            try {
+                val f = obj.javaClass.declaredFields.firstOrNull { it.name.equals(name, true) }
+                if (f != null) {
+                    f.isAccessible = true
+                    return f.get(obj)
+                }
+            } catch (_: Throwable) {}
+        }
+        return null
+    }
+
+    private fun extractLinkData(link: Any, apiName: String): PlayableLink? {
+        val url = (getProp(link, "url", "getUrl") as? String)?.trim()
+        if (url.isNullOrBlank()) return null
+
+        val referer = (getProp(link, "referer", "getReferer") as? String)?.takeIf { it.isNotBlank() }
+        val headers = HashMap<String, String>()
+        val rawHeaders = getProp(link, "headers", "getHeaders")
+        if (rawHeaders is Map<*, *>) {
+            for ((k, v) in rawHeaders) {
+                if (k != null && v != null) headers[k.toString()] = v.toString()
+            }
+        }
+
+        val name = (getProp(link, "name", "getName") as? String) ?: ""
+        val source = (getProp(link, "source", "getSource") as? String) ?: apiName
+        val quality = (getProp(link, "quality", "getQuality")?.toString()) ?: ""
+
+        val typeRaw = (getProp(link, "type", "getType")?.toString() ?: "").lowercase()
+        val isM3u8 = (getProp(link, "isM3u8", "isM3U8") as? Boolean) == true ||
+            typeRaw.contains("m3u8") ||
+            url.lowercase().contains(".m3u8")
+
+        val isDash = typeRaw.contains("dash") || url.lowercase().contains(".mpd")
+        val typeHint = when {
+            isM3u8 -> "m3u8"
+            isDash -> "dash"
+            else -> "video"
+        }
+
+        return PlayableLink(
+            url = url,
+            referer = referer,
+            headers = headers,
+            name = name,
+            source = source,
+            quality = quality,
+            typeHint = typeHint
+        )
+    }
+
+    private fun onResultClick(item: SearchResponse) {
+        lifecycleScope.launch {
+            statusText = "Loading links: ${item.name}..."
+            val apis = pm.allApis()
+            if (apis.isEmpty()) {
+                Toast.makeText(this@MainActivity, "কোনো API লোড নেই", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val preferred = apis.filter { it.name == item.apiName }
+            val candidates = (preferred + apis.filterNot { it.name == item.apiName }).distinct()
+
+            val foundLinks = Collections.synchronizedList(mutableListOf<PlayableLink>())
+            var lastError: String? = null
+
+            for (api in candidates) {
+                if (foundLinks.isNotEmpty()) break
+                withContext(Dispatchers.IO) {
+                    // ১) load() থেকে videos চেক
+                    try {
+                        val loadResp = withTimeoutOrNull(8000L) { api.load(item.url) }
+                        if (loadResp != null) {
+                            val videos = getProp(loadResp, "videos", "getVideos") as? List<*>
+                            videos?.forEach { v ->
+                                if (v != null) {
+                                    val p = extractLinkData(v, api.name)
+                                    if (p != null && foundLinks.none { it.url == p.url }) foundLinks.add(p)
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {}
+
+                    // ২) loadLinks() থেকে সব extractor লিংক সংগ্রহ
+                    var job: Job? = null
+                    var callbacksDone = false
+                    job = launch(Dispatchers.IO) {
+                        try {
+                            api.loadLinks(item.url, false, {}) { link ->
+                                val p = extractLinkData(link, api.name)
+                                if (p != null && foundLinks.none { it.url == p.url }) {
+                                    foundLinks.add(p)
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            lastError = "${api.name}: ${t.javaClass.simpleName}: ${t.message}"
+                        } finally {
+                            callbacksDone = true
+                        }
+                    }
+
+                    val start = System.currentTimeMillis()
+                    while (System.currentTimeMillis() - start < 20000L) {
+                        if (foundLinks.isNotEmpty() && callbacksDone) {
+                            delay(1000)
+                            break
+                        }
+                        if (callbacksDone && System.currentTimeMillis() - start > 6000L) break
+                        delay(200)
+                    }
+                    job?.cancel()
+                }
+            }
+
+            if (foundLinks.isEmpty()) {
+                val msg = lastError ?: pm.errors().lastOrNull() ?: "Extractor কোনো লিংক দিতে পারেনি"
+                Toast.makeText(this@MainActivity, "No playable link found: $msg", Toast.LENGTH_LONG).show()
+                statusText = "No links: $msg"
+                render()
+                return@launch
+            }
+
+            if (foundLinks.size == 1) {
+                openPlayer(foundLinks[0])
+            } else {
+                val labels = foundLinks.mapIndexed { idx, l ->
+                    val q = if (l.quality.isNotBlank()) " [${l.quality}]" else ""
+                    val t = l.name.ifBlank { l.source.ifBlank { "Link ${idx + 1}" } }
+                    val type = if (l.typeHint == "m3u8") " (HLS)" else ""
+                    "$t$q$type"
+                }.toTypedArray()
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Select link: ${item.name}")
+                    .setItems(labels) { _, which -> openPlayer(foundLinks[which]) }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun openPlayer(link: PlayableLink) {
+        startActivity(Intent(this@MainActivity, PlayerActivity::class.java).apply {
+            putExtra("url", link.url)
+            putExtra("referer", link.referer)
+            putExtra("headers", link.headers)
+            putExtra("typeHint", link.typeHint)
+        })
+    }
+
+    private fun simpleWatcher(onChange: (String) -> Unit) = object : android.text.TextWatcher {
+        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        override fun afterTextChanged(s: android.text.Editable?) { onChange(s?.toString() ?: "") }
+    }
+}
