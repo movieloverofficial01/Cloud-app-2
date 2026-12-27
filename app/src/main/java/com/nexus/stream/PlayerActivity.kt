@@ -10,10 +10,10 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.dash.DashMediaSource
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
@@ -24,7 +24,6 @@ import okhttp3.Request
 
 class PlayerActivity : AppCompatActivity() {
     private lateinit var player: ExoPlayer
-    private lateinit var view: PlayerView
     private var triedHlsRetry = false
     private var currentUrl: String = ""
 
@@ -58,14 +57,13 @@ class PlayerActivity : AppCompatActivity() {
                 "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
         }
 
-        val dataSourceFactory = OkHttpDataSource.Factory(App.httpClient)
-            .setDefaultRequestProperties(headers)
+        val dataSourceFactory = createDataSourceFactory(headers)
 
         player = ExoPlayer.Builder(this)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
 
-        view = PlayerView(this).apply {
+        val view = PlayerView(this).apply {
             player = this@PlayerActivity.player
             useController = true
         }
@@ -92,25 +90,30 @@ class PlayerActivity : AppCompatActivity() {
         })
 
         lifecycleScope.launch {
-            val probedUrl = withContext(Dispatchers.IO) {
+            val probed = withContext(Dispatchers.IO) {
                 probeAndResolve(url, headers, typeHint)
             }
-            currentUrl = probedUrl.url
-            playMedia(probedUrl.url, headers, probedUrl.typeHint)
+            currentUrl = probed.url
+            playMedia(probed.url, headers, probed.typeHint)
         }
     }
 
     private data class ProbeResult(val url: String, val typeHint: String)
 
+    private fun createDataSourceFactory(headers: Map<String, String>): DefaultHttpDataSource.Factory {
+        return DefaultHttpDataSource.Factory()
+            .setDefaultRequestProperties(headers)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(20000)
+            .setReadTimeoutMs(20000)
+    }
+
     private fun probeAndResolve(initialUrl: String, headers: Map<String, String>, hint: String): ProbeResult {
         var url = initialUrl
         var typeHint = hint
-
         try {
-            val reqBuilder = Request.Builder().url(url)
-                .header("Range", "bytes=0-2048")
+            val reqBuilder = Request.Builder().url(url).header("Range", "bytes=0-2048")
             headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-
             App.httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 val finalUrl = resp.request.url.toString()
                 val contentType = (resp.header("Content-Type") ?: "").lowercase()
@@ -124,13 +127,10 @@ class PlayerActivity : AppCompatActivity() {
                 ) {
                     return ProbeResult(finalUrl, "m3u8")
                 }
-
                 if (text.contains("<MPD", true) || contentType.contains("dash+xml")) {
                     return ProbeResult(finalUrl, "dash")
                 }
-
                 if (text.contains("<html", true) || text.contains("<!doctype", true)) {
-                    // HTML পেজ হলে ভেতর থেকে আসল ভিডিও/ইফ্রেম লিংক খুঁজি
                     val patterns = listOf(
                         Regex("""window\.location\.(?:replace|href)\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE),
                         Regex("""location\.href\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE),
@@ -152,46 +152,33 @@ class PlayerActivity : AppCompatActivity() {
                 }
             }
         } catch (_: Throwable) {}
-
         return ProbeResult(url, typeHint)
     }
 
     private fun playMedia(url: String, headers: Map<String, String>, typeHint: String) {
         if (typeHint == "html") {
-            Toast.makeText(
-                this,
-                "লিংকটি ভিডিও ফাইল নয় (HTML পেজ/Cloudflare ব্লক)। অন্য লিংক ট্রাই করুন।",
-                Toast.LENGTH_LONG
-            ).show()
+            Toast.makeText(this, "লিংকটি HTML পেজ, ভিডিও নয়। অন্য লিংক ট্রাই করুন।", Toast.LENGTH_LONG).show()
             return
         }
-
-        val dataSourceFactory = OkHttpDataSource.Factory(App.httpClient)
-            .setDefaultRequestProperties(headers)
-
-        val mediaItemBuilder = MediaItem.Builder().setUri(url)
+        val dataSourceFactory = createDataSourceFactory(headers)
+        val itemBuilder = MediaItem.Builder().setUri(url)
         val lowerUrl = url.lowercase()
-
         val isHls = typeHint == "m3u8" || lowerUrl.contains(".m3u8")
         val isDash = typeHint == "dash" || lowerUrl.contains(".mpd")
 
         val mediaSource = when {
             isHls -> {
-                mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-                HlsMediaSource.Factory(dataSourceFactory)
-                    .createMediaSource(mediaItemBuilder.build())
+                itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                HlsMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
             }
             isDash -> {
-                mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
-                DashMediaSource.Factory(dataSourceFactory)
-                    .createMediaSource(mediaItemBuilder.build())
+                itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
+                DashMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
             }
             else -> {
-                ProgressiveMediaSource.Factory(dataSourceFactory)
-                    .createMediaSource(mediaItemBuilder.build())
+                ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
             }
         }
-
         player.setMediaSource(mediaSource)
         player.prepare()
         player.playWhenReady = true
