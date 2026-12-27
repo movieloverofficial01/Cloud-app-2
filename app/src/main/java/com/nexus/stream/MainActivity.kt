@@ -16,7 +16,6 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.lagradost.cloudstream3.SearchResponse
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -627,9 +626,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val name = (getProp(link, "name", "getName") as? String) ?: ""
-        val source = (getProp(link, "source", "getSource") as? String) ?: apiName
-        val quality = (getProp(link, "quality", "getQuality")?.toString()) ?: ""
+        val name = (getProp(link, "name", "getName") as? String)?.trim() ?: ""
+        val source = (getProp(link, "source", "getSource") as? String)?.trim() ?: apiName
+        val quality = (getProp(link, "quality", "getQuality")?.toString())?.trim() ?: ""
         val typeRaw = (getProp(link, "type", "getType")?.toString() ?: "").lowercase()
         val isM3u8 = (getProp(link, "isM3u8", "isM3U8") as? Boolean) == true ||
             typeRaw.contains("m3u8") || url.lowercase().contains(".m3u8")
@@ -649,6 +648,34 @@ class MainActivity : AppCompatActivity() {
             quality = quality,
             typeHint = typeHint
         )
+    }
+
+    private fun buildCleanSourceLabel(l: PlayableLink): String {
+        val src = l.source.trim()
+        val nm = l.name.trim()
+        val q = l.quality.trim()
+
+        // CloudStream-এ name-ই আসল সোর্সের নাম (যেমন "(BDIX) Circle FTP [Domain]")
+        var label = when {
+            nm.isNotBlank() && (nm.contains("[") || !nm.equals(src, true)) -> nm
+            src.isNotBlank() -> src
+            else -> "Source"
+        }
+
+        // name আর source দুটোতেই একই প্রোভাইডার নাম থাকলে ডুপ্লিকেট করব না
+        if (src.isNotBlank() && !label.contains(src.substringBefore("[").trim(), true) &&
+            !src.contains(label.substringBefore("[").trim(), true)
+        ) {
+            label = "$src $label"
+        }
+
+        if (q.isNotBlank() && !label.contains(q, true) &&
+            !q.equals("400", true) && !q.equals("401", true)
+        ) {
+            label = "$label • $q"
+        }
+
+        return label.ifBlank { "Source" }
     }
 
     private fun onResultClick(item: SearchResponse) {
@@ -730,18 +757,7 @@ class MainActivity : AppCompatActivity() {
 
         for (l in links) {
             urls.add(l.url)
-            val label = buildString {
-                if (l.source.isNotBlank()) append(l.source)
-                if (l.quality.isNotBlank()) {
-                    if (isNotEmpty()) append(" ")
-                    append("[${l.quality}]")
-                }
-                if (l.name.isNotBlank() && !l.name.equals(l.source, true)) {
-                    if (isNotEmpty()) append(" ")
-                    append(l.name)
-                }
-            }.ifBlank { "Source ${urls.size}" }
-            names.add(label)
+            names.add(buildCleanSourceLabel(l))
             referers.add(l.referer ?: "")
             hints.add(l.typeHint)
             headersList.add(l.headers)
