@@ -3,7 +3,6 @@ package com.nexus.stream
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
-import android.text.method.ScrollingMovementMethod
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
@@ -94,7 +93,7 @@ class MainActivity : AppCompatActivity() {
 
         status = TextView(this).apply {
             setTextColor(Color.parseColor("#7CFC00"))
-            textSize = 14f
+            textSize = 13f
             setPadding(0, dp(8), 0, dp(8))
         }
         root.addView(status)
@@ -107,11 +106,11 @@ class MainActivity : AppCompatActivity() {
         root.addView(rv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         logView = TextView(this).apply {
-            setTextColor(Color.parseColor("#BBBBBB"))
+            setTextColor(Color.parseColor("#CCCCCC"))
             textSize = 11f
             setPadding(dp(8), dp(8), dp(8), dp(8))
             setBackgroundColor(Color.parseColor("#1E1E1E"))
-            setMovementMethod(ScrollingMovementMethod())
+            maxLines = 8
         }
         root.addView(logView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(130)))
 
@@ -127,13 +126,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateStatus() {
-        status.text = "APIs loaded: ${pm.apiCount()}"
+        status.text = "APIs loaded: ${pm.apiCount()} | Plugins: ${pm.pluginCount()}"
     }
 
     private fun appendLog(msg: String) {
         val all = pm.logs()
-        logView.text = all.takeLast(60).joinToString("\n")
-        logView.scrollTo(0, logView.layout?.height ?: 0)
+        logView.text = all.takeLast(8).joinToString("\n")
+        status.text = "APIs: ${pm.apiCount()} | ${msg.take(45)}"
     }
 
     private fun loadRepos(repos: List<String>) {
@@ -148,6 +147,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun doSearch(q: String) {
         adapter.clear()
+        if (pm.apiCount() == 0) {
+            status.text = "API নেই! আগে Load চাপুন বা লগ দেখুন"
+            loadRepos(App.DEFAULT_REPOS)
+            return
+        }
         status.text = "Searching ${pm.apiCount()} APIs for '$q'..."
         lifecycleScope.launch {
             val results = runCatching { pm.searchAll(q) }.getOrDefault(emptyList())
@@ -160,15 +164,11 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             status.text = "Loading links: ${item.name}"
             val apis = pm.allApis()
-            if (apis.isEmpty()) {
-                status.text = "No APIs loaded"
-                return@launch
-            }
+            if (apis.isEmpty()) return@launch
             val preferred = apis.filter { it.name == item.apiName }
             val candidates = (preferred + apis.filterNot { it.name == item.apiName }).distinct()
 
             var foundLink: PlayableLink? = null
-
             for (api in candidates) {
                 if (foundLink != null) break
                 foundLink = withTimeoutOrNull(15000L) {
@@ -194,7 +194,7 @@ class MainActivity : AppCompatActivity() {
                     putExtra("title", item.name)
                 })
             } else {
-                status.text = "No playable links found for ${item.name}"
+                status.text = "No playable links found"
             }
         }
     }
@@ -211,7 +211,6 @@ class MainActivity : AppCompatActivity() {
                 url = link.javaClass.getDeclaredField("url").apply { isAccessible = true }.get(link) as? String
             } catch (_: Throwable) {}
         }
-
         if (url.isNullOrBlank()) return null
 
         try {
@@ -227,15 +226,7 @@ class MainActivity : AppCompatActivity() {
             if (h is Map<*, *>) {
                 for ((k, v) in h) if (k != null && v != null) headers[k.toString()] = v.toString()
             }
-        } catch (_: Throwable) {
-            try {
-                val f = link.javaClass.getDeclaredField("headers").apply { isAccessible = true }
-                val h = f.get(link)
-                if (h is Map<*, *>) {
-                    for ((k, v) in h) if (k != null && v != null) headers[k.toString()] = v.toString()
-                }
-            } catch (_: Throwable) {}
-        }
+        } catch (_: Throwable) {}
 
         return PlayableLink(url, referer, headers)
     }
