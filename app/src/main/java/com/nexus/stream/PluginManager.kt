@@ -26,6 +26,7 @@ class PluginManager(private val ctx: Context) {
     @Volatile var onLog: ((String) -> Unit)? = null
 
     fun apiCount() = mainApis.size
+    fun pluginCount() = plugins.size
     fun allApis(): List<MainAPI> = mainApis.toList()
     fun logs(): List<String> = logs.toList()
 
@@ -36,31 +37,32 @@ class PluginManager(private val ctx: Context) {
     }
 
     suspend fun loadRepo(repoUrl: String) = withContext(Dispatchers.IO) {
-        log("Loading repo: $repoUrl")
+        log("Repo: $repoUrl")
         try {
+            initApiHolder()
             val body = httpGet(repoUrl)
             if (body == null) {
-                log("Repo failed: empty response")
+                log("Repo empty response")
                 return@withContext
             }
             val obj = JSONObject(body)
             val lists = obj.optJSONArray("pluginLists")
-            if (lists != null) {
-                for (i in 0 until lists.length()) {
-                    loadPluginList(lists.getString(i))
-                }
-            } else {
-                log("This repo has no pluginLists (not a CloudStream repo)")
+            if (lists == null) {
+                log("No pluginLists (not CloudStream repo)")
+                return@withContext
+            }
+            for (i in 0 until lists.length()) {
+                loadPluginList(lists.getString(i))
             }
         } catch (t: Throwable) {
-            log("Repo error: ${t.javaClass.simpleName}: ${t.message}")
+            log("Repo err: ${t.javaClass.simpleName}: ${t.message}")
         } finally {
             onUpdate?.invoke()
         }
     }
 
     private suspend fun loadPluginList(url: String) = withContext(Dispatchers.IO) {
-        log("Loading plugin list: $url")
+        log("Plugin list...")
         try {
             val body = httpGet(url) ?: return@withContext
             val arr = JSONArray(body)
@@ -75,7 +77,7 @@ class PluginManager(private val ctx: Context) {
                 }
             }
         } catch (t: Throwable) {
-            log("Plugin list error: ${t.message}")
+            log("List err: ${t.message}")
         }
     }
 
@@ -85,9 +87,8 @@ class PluginManager(private val ctx: Context) {
             val dir = File(ctx.filesDir, "plugins").apply { mkdirs() }
             val jar = File(dir, displayName.replace(Regex("[^a-zA-Z0-9]"), "_") + ".jar")
             if (!jar.exists() || jar.length() < 1000) {
-                log("Downloading $displayName...")
                 val bytes = httpGetBytes(jarUrl) ?: run {
-                    log("Download failed: $displayName")
+                    log("DL fail: $displayName")
                     return
                 }
                 jar.writeBytes(bytes)
@@ -103,10 +104,31 @@ class PluginManager(private val ctx: Context) {
             plugins[displayName] = plugin
             collectApisFromHolder()
             collectApisFromPlugin(plugin)
-            log("Loaded $displayName (APIs: ${mainApis.size})")
+            log("OK: $displayName (APIs: ${mainApis.size})")
         } catch (t: Throwable) {
-            log("Plugin $displayName failed: ${t.javaClass.simpleName}: ${t.message}")
+            log("FAIL $displayName: ${t.javaClass.simpleName}: ${t.message}")
         }
+    }
+
+    private fun initApiHolder() {
+        try {
+            val holder = Class.forName("com.lagradost.cloudstream3.APIHolder")
+            val instance = try {
+                holder.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+            } catch (_: Throwable) { null }
+
+            for (m in holder.declaredMethods) {
+                if (m.name.equals("init", true)) {
+                    try {
+                        m.isAccessible = true
+                        when (m.parameterCount) {
+                            0 -> m.invoke(instance)
+                            1 -> m.invoke(instance, ctx)
+                        }
+                    } catch (_: Throwable) {}
+                }
+            }
+        } catch (_: Throwable) {}
     }
 
     private fun setPluginContext(plugin: BasePlugin, context: Context) {
@@ -117,17 +139,6 @@ class PluginManager(private val ctx: Context) {
                     try {
                         f.isAccessible = true
                         f.set(plugin, context)
-                    } catch (_: Throwable) {}
-                }
-            }
-            for (m in c.declaredMethods) {
-                if ((m.name == "setContext" || m.name == "init") && m.parameterCount == 1) {
-                    try {
-                        val pt = m.parameterTypes[0]
-                        if (pt.isAssignableFrom(Context::class.java)) {
-                            m.isAccessible = true
-                            m.invoke(plugin, context)
-                        }
                     } catch (_: Throwable) {}
                 }
             }
@@ -144,83 +155,59 @@ class PluginManager(private val ctx: Context) {
                     addApiValues(f.get(plugin))
                 } catch (_: Throwable) {}
             }
-            for (m in c.declaredMethods) {
-                if (m.parameterCount == 0 && (m.name.startsWith("get") || m.name.contains("api", true))) {
-                    try {
-                        m.isAccessible = true
-                        addApiValues(m.invoke(plugin))
-                    } catch (_: Throwable) {}
-                }
-            }
             c = c.superclass
         }
     }
 
     private fun collectApisFromHolder() {
         try {
-            val holderClass = Class.forName("com.lagradost.cloudstream3.APIHolder")
+            val holder = Class.forName("com.lagradost.cloudstream3.APIHolder")
             val instance = try {
-                val f = holderClass.getDeclaredField("INSTANCE")
-                f.isAccessible = true
-                f.get(null)
-            } catch (_: Throwable) {
-                null
-            }
-            for (f in holderClass.declaredFields) {
+                holder.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+            } catch (_: Throwable) { null }
+
+            for (f in holder.declaredFields) {
                 if (f.name == "INSTANCE") continue
                 try {
                     f.isAccessible = true
                     addApiValues(f.get(instance))
                 } catch (_: Throwable) {}
             }
-            if (instance != null) {
-                for (f in holderClass.declaredFields) {
-                    try {
-                        f.isAccessible = true
-                        addApiValues(f.get(instance))
-                    } catch (_: Throwable) {}
-                }
-                for (m in holderClass.declaredMethods) {
-                    if (m.parameterCount == 0) {
-                        try {
-                            m.isAccessible = true
-                            addApiValues(m.invoke(instance))
-                        } catch (_: Throwable) {}
-                    }
-                }
-            }
-        } catch (_: Throwable) {
-        }
+        } catch (_: Throwable) {}
     }
 
     private fun addApiValues(value: Any?) {
         when (value) {
+            null -> return
             is MainAPI -> addApi(value)
             is Map<*, *> -> value.values.forEach { addApiValues(it) }
             is Collection<*> -> value.forEach { addApiValues(it) }
             is Array<*> -> value.forEach { addApiValues(it) }
+            else -> {
+                try {
+                    val m = value.javaClass.getMethod("getValue")
+                    val v = m.invoke(value)
+                    if (v != null && v !== value) addApiValues(v)
+                } catch (_: Throwable) {}
+            }
         }
     }
 
     private fun addApi(api: MainAPI) {
         if (!mainApis.contains(api)) {
             mainApis.add(api)
-            log("API registered: ${api.name}")
+            log("API: ${api.name}")
         }
     }
 
     suspend fun searchAll(query: String) = coroutineScope {
         val apis = mainApis.toList()
-        if (apis.isEmpty()) {
-            log("No APIs loaded for search")
-            return@coroutineScope emptyList()
-        }
+        if (apis.isEmpty()) return@coroutineScope emptyList()
         apis.map { api ->
             async(Dispatchers.IO) {
                 try {
                     api.search(query) ?: emptyList()
-                } catch (t: Throwable) {
-                    log("Search failed ${api.name}: ${t.message}")
+                } catch (_: Throwable) {
                     emptyList()
                 }
             }
@@ -229,17 +216,11 @@ class PluginManager(private val ctx: Context) {
 
     private fun httpGet(url: String): String? =
         http.newCall(
-            Request.Builder()
-                .url(url)
-                .header("User-Agent", "Mozilla/5.0")
-                .build()
+            Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
         ).execute().use { it.body?.string() }
 
     private fun httpGetBytes(url: String): ByteArray? =
         http.newCall(
-            Request.Builder()
-                .url(url)
-                .header("User-Agent", "Mozilla/5.0")
-                .build()
+            Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
         ).execute().use { it.body?.bytes() }
 }
