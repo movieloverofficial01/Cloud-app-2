@@ -58,13 +58,16 @@ class MainActivity : AppCompatActivity() {
             setHintTextColor(Color.GRAY)
             setTextColor(Color.WHITE)
             setSingleLine(true)
-            setText(App.DEFAULT_REPOS.first())
+            setText(App.getRepoUrl(this@MainActivity))
         }
         val loadBtn = Button(this).apply {
             text = "Load"
             setOnClickListener {
                 val url = repoInput.text.toString().trim()
-                if (url.isNotEmpty()) loadRepos(listOf(url))
+                if (url.isNotEmpty()) {
+                    App.setRepoUrl(this@MainActivity, url)
+                    loadRepos(listOf(url))
+                }
             }
         }
         repoRow.addView(repoInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -120,7 +123,7 @@ class MainActivity : AppCompatActivity() {
 
         if (pm.apiCount() == 0 && !autoLoadDone) {
             autoLoadDone = true
-            loadRepos(App.DEFAULT_REPOS)
+            loadRepos(listOf(App.getRepoUrl(this)))
         }
         updateStatus()
     }
@@ -148,15 +151,14 @@ class MainActivity : AppCompatActivity() {
     private fun doSearch(q: String) {
         adapter.clear()
         if (pm.apiCount() == 0) {
-            status.text = "API নেই! আগে Load চাপুন বা লগ দেখুন"
-            loadRepos(App.DEFAULT_REPOS)
+            status.text = "API নেই! আগে Load চাপুন"
             return
         }
         status.text = "Searching ${pm.apiCount()} APIs for '$q'..."
         lifecycleScope.launch {
             val results = runCatching { pm.searchAll(q) }.getOrDefault(emptyList())
             adapter.setAll(results)
-            status.text = "Found ${results.size} results (APIs: ${pm.apiCount()})"
+            status.text = "Found ${results.size} results"
         }
     }
 
@@ -215,11 +217,7 @@ class MainActivity : AppCompatActivity() {
 
         try {
             referer = link.javaClass.getMethod("getReferer").invoke(link) as? String
-        } catch (_: Throwable) {
-            try {
-                referer = link.javaClass.getDeclaredField("referer").apply { isAccessible = true }.get(link) as? String
-            } catch (_: Throwable) {}
-        }
+        } catch (_: Throwable) {}
 
         try {
             val h = link.javaClass.getMethod("getHeaders").invoke(link)
