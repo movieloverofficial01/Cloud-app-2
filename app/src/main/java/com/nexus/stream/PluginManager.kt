@@ -44,7 +44,7 @@ data class PluginInfo(
 )
 
 class PluginManager(private val ctx: Context) {
-    private val http = OkHttpClient()
+    private val http: OkHttpClient get() = App.httpClient
     private val pluginsDir = File(ctx.filesDir, "plugins").apply { mkdirs() }
 
     val repos = CopyOnWriteArrayList<RepoInfo>()
@@ -53,16 +53,25 @@ class PluginManager(private val ctx: Context) {
     private val loadedPlugins = ConcurrentHashMap<String, BasePlugin>()
     private val lastErrors = CopyOnWriteArrayList<String>()
 
+    @Volatile private var extractorsReady = false
     @Volatile var onUpdate: (() -> Unit)? = null
 
     init {
-        initCloudstreamContext(ctx)
-        loadSavedRepos()
-        autoLoadDownloadedJars()
+        Thread {
+            try {
+                initCloudstreamContext(ctx)
+                registerBuiltinExtractors()
+                loadSavedRepos()
+                autoLoadDownloadedJars()
+                onUpdate?.invoke()
+            } catch (_: Throwable) {}
+        }.start()
     }
 
     fun attachActivity(activity: Activity) {
-        initCloudstreamContext(activity)
+        try {
+            initCloudstreamContext(activity)
+        } catch (_: Throwable) {}
     }
 
     fun allApis(): List<MainAPI> = mainApis.toList()
@@ -90,7 +99,19 @@ class PluginManager(private val ctx: Context) {
 
     private fun logErr(msg: String) {
         lastErrors.add(msg)
-        if (lastErrors.size > 30) lastErrors.removeAt(0)
+        if (lastErrors.size > 40) lastErrors.removeAt(0)
+    }
+
+    fun ensureExtractors() {
+        if (!extractorsReady) {
+            synchronized(this) {
+                if (!extractorsReady) {
+                    initCloudstreamContext(ctx)
+                    registerBuiltinExtractors()
+                    extractorsReady = true
+                }
+            }
+        }
     }
 
     private fun loadSavedRepos() {
@@ -110,7 +131,7 @@ class PluginManager(private val ctx: Context) {
                 if (pl != null) {
                     for (j in 0 until pl.length()) r.pluginLists.add(pl.getString(j))
                 }
-                repos.add(r)
+                if (repos.none { it.url == r.url }) repos.add(r)
             }
         } catch (_: Throwable) {}
     }
@@ -135,16 +156,12 @@ class PluginManager(private val ctx: Context) {
     }
 
     private fun autoLoadDownloadedJars() {
-        Thread {
-            try {
-                initCloudstreamContext(ctx)
-                val files = pluginsDir.listFiles { f -> f.extension == "jar" } ?: return@Thread
-                for (f in files) {
-                    loadJarByScanning(f, f.nameWithoutExtension)
-                }
-                onUpdate?.invoke()
-            } catch (_: Throwable) {}
-        }.start()
+        try {
+            val files = pluginsDir.listFiles { f -> f.extension == "jar" } ?: return
+            for (f in files) {
+                loadJarByScanning(f, f.nameWithoutExtension)
+            }
+        } catch (_: Throwable) {}
     }
 
     suspend fun addRepo(url: String): Boolean = withContext(Dispatchers.IO) {
@@ -236,6 +253,7 @@ class PluginManager(private val ctx: Context) {
     suspend fun downloadAndLoad(plugin: PluginInfo): Boolean = withContext(Dispatchers.IO) {
         try {
             initCloudstreamContext(ctx)
+            registerBuiltinExtractors()
             val jar = jarFile(plugin.name, plugin.internalName)
             if (jar.exists()) {
                 jar.setWritable(true)
@@ -276,43 +294,58 @@ class PluginManager(private val ctx: Context) {
 
     private fun loadJarByScanning(jar: File, internalName: String): Boolean {
         return try {
+            ensureExtractors()
             initCloudstreamContext(ctx)
             val loader = DexClassLoader(jar.absolutePath, pluginsDir.absolutePath, null, ctx.classLoader)
             val scanned = scanDexClasses(jar)
-            val candidates = findClassCandidates(scanned, internalName)
-
             var loadedAny = false
 
-            for (className in candidates) {
-                try {
-                    val clazz = loader.loadClass(className)
-                    if (BasePlugin::class.java.isAssignableFrom(clazz) && !clazz.isInterface) {
-                        val plugin = clazz.getDeclaredConstructor().newInstance() as BasePlugin
-                        setPluginContext(plugin, ctx)
-                        plugin.load()
-                        loadedPlugins[internalName] = plugin
-                        collectApisFromHolder()
-                        collectApisFromPlugin(plugin)
-                        loadedAny = true
-                        break
-                    }
-                } catch (_: Throwable) {}
+            // 1) BasePlugin আগে লোড করি
+            val basePluginClass = try {
+                Class.forName("com.lagradost.cloudstream3.plugins.BasePlugin")
+            } catch (_: Throwable) {
+                BasePlugin::class.java
             }
 
             for (className in scanned) {
                 try {
                     val clazz = loader.loadClass(className)
-                    if (MainAPI::class.java.isAssignableFrom(clazz) &&
+                    if (basePluginClass.isAssignableFrom(clazz) &&
                         !clazz.isInterface &&
                         !Modifier.isAbstract(clazz.modifiers)
                     ) {
-                        val api = clazz.getDeclaredConstructor().newInstance() as MainAPI
-                        addApi(api)
+                        val plugin = clazz.getDeclaredConstructor().newInstance() as BasePlugin
+                        setPluginContext(plugin, ctx)
+                        plugin.load()
+                        loadedPlugins[internalName] = plugin
                         loadedAny = true
                     }
                 } catch (_: Throwable) {}
             }
 
+            // 2) জার-এর ভেতরের Extractors রেজিস্টার করি
+            registerExtractorsFromClasses(loader, scanned)
+
+            // 3) APIHolder থেকে সব API সংগ্রহ করি
+            collectApisFromHolder()
+
+            // 4) যদি BasePlugin থেকে কোনো API না আসে, তাহলে সরাসরি MainAPI ইনস্ট্যান্সিয়েট করি
+            val before = mainApis.size
+            if (!loadedAny || mainApis.none { it.javaClass.classLoader == loader }) {
+                for (className in scanned) {
+                    try {
+                        val clazz = loader.loadClass(className)
+                        if (MainAPI::class.java.isAssignableFrom(clazz) &&
+                            !clazz.isInterface &&
+                            !Modifier.isAbstract(clazz.modifiers)
+                        ) {
+                            val api = clazz.getDeclaredConstructor().newInstance() as MainAPI
+                            addApi(api)
+                            loadedAny = true
+                        }
+                    } catch (_: Throwable) {}
+                }
+            }
             collectApisFromHolder()
             loadedAny
         } catch (t: Throwable) {
@@ -321,32 +354,96 @@ class PluginManager(private val ctx: Context) {
         }
     }
 
-    private fun findClassCandidates(scanned: List<String>, internalName: String): List<String> {
-        val out = LinkedHashSet<String>()
-        val clean = internalName.substringBefore(".jar").substringBefore("-")
-        out.add(clean)
-        out.add("com.lagradost.$clean")
-        out.add("com.lagradost.${clean}Plugin")
-        out.add("${clean}Plugin")
-        out.add("com.phisher98.$clean")
+    private fun registerBuiltinExtractors() {
+        try {
+            val extractorBase = Class.forName("com.lagradost.cloudstream3.utils.ExtractorApi")
+            val apk = File(ctx.applicationInfo.sourceDir)
+            val classes = LinkedHashSet<String>()
+            try {
+                ZipFile(apk).use { zip ->
+                    val entries = zip.entries().toList().filter { it.name.startsWith("classes") && it.name.endsWith(".dex") }
+                    for (e in entries) {
+                        val bytes = zip.getInputStream(e).readBytes()
+                        parseDexClasses(bytes, classes)
+                    }
+                }
+            } catch (_: Throwable) {}
 
-        val needle = clean.lowercase()
-        val sorted = scanned
-            .filterNot { it.startsWith("com.lagradost.cloudstream3.") && !it.lowercase().contains(needle) }
-            .sortedByDescending { cls ->
-                val l = cls.lowercase()
-                when {
-                    l == needle -> 100
-                    l.endsWith(".$needle") -> 95
-                    l.endsWith("${needle}plugin") -> 90
-                    l.contains(needle) -> 85
-                    l.endsWith("plugin") || l.endsWith("provider") -> 70
-                    !cls.contains('$') -> 20
-                    else -> 0
+            val targetPrefixes = listOf(
+                "com.lagradost.cloudstream3.extractors.",
+                "com.lagradost.cloudstream3.network."
+            )
+            for (clsName in classes) {
+                if (targetPrefixes.none { clsName.startsWith(it) }) continue
+                if (clsName.contains('$')) continue
+                try {
+                    val clazz = Class.forName(clsName, false, ctx.classLoader)
+                    if (extractorBase.isAssignableFrom(clazz) &&
+                        !clazz.isInterface &&
+                        !Modifier.isAbstract(clazz.modifiers)
+                    ) {
+                        val inst = clazz.getDeclaredConstructor().newInstance()
+                        addExtractorToHolder(inst)
+                    }
+                } catch (_: Throwable) {}
+            }
+            extractorsReady = true
+        } catch (_: Throwable) {
+            extractorsReady = true
+        }
+    }
+
+    private fun registerExtractorsFromClasses(loader: ClassLoader, classes: List<String>) {
+        try {
+            val extractorBase = Class.forName("com.lagradost.cloudstream3.utils.ExtractorApi")
+            for (clsName in classes) {
+                if (clsName.contains('$')) continue
+                try {
+                    val clazz = loader.loadClass(clsName)
+                    if (extractorBase.isAssignableFrom(clazz) &&
+                        !clazz.isInterface &&
+                        !Modifier.isAbstract(clazz.modifiers)
+                    ) {
+                        val inst = clazz.getDeclaredConstructor().newInstance()
+                        addExtractorToHolder(inst)
+                    }
+                } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun addExtractorToHolder(extractor: Any) {
+        try {
+            val holder = Class.forName("com.lagradost.cloudstream3.APIHolder")
+            val inst = try {
+                holder.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+            } catch (_: Throwable) { null }
+
+            for (m in holder.declaredMethods) {
+                if (m.name.equals("addExtractor", true) && m.parameterCount == 1) {
+                    try {
+                        m.isAccessible = true
+                        m.invoke(inst, extractor)
+                        return
+                    } catch (_: Throwable) {}
                 }
             }
-        out.addAll(sorted.take(150))
-        return out.toList()
+
+            for (f in holder.declaredFields) {
+                if (f.name.lowercase().contains("extractor")) {
+                    try {
+                        f.isAccessible = true
+                        val target = if (Modifier.isStatic(f.modifiers)) null else inst
+                        val v = f.get(target)
+                        if (v is MutableList<*>) {
+                            @Suppress("UNCHECKED_CAST")
+                            (v as MutableList<Any>).add(extractor)
+                            return
+                        }
+                    } catch (_: Throwable) {}
+                }
+            }
+        } catch (_: Throwable) {}
     }
 
     private fun scanDexClasses(jar: File): List<String> {
@@ -401,6 +498,7 @@ class PluginManager(private val ctx: Context) {
             ((b[off + 3].toInt() and 0xFF) shl 24)
 
     private fun initCloudstreamContext(context: Context) {
+        // CommonActivity / CloudstreamApp context + activity
         val contextClassNames = listOf(
             "com.lagradost.cloudstream3.CommonActivity",
             "com.lagradost.cloudstream3.CommonActivity\$Companion",
@@ -411,9 +509,8 @@ class PluginManager(private val ctx: Context) {
                 val cls = Class.forName(name)
                 val inst = try {
                     cls.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
-                } catch (_: Throwable) {
-                    null
-                }
+                } catch (_: Throwable) { null }
+
                 for (f in cls.declaredFields) {
                     try {
                         f.isAccessible = true
@@ -425,6 +522,7 @@ class PluginManager(private val ctx: Context) {
                         }
                     } catch (_: Throwable) {}
                 }
+
                 for (m in cls.declaredMethods) {
                     if ((m.name == "setContext" || m.name == "setActivity" || m.name == "init") && m.parameterCount == 1) {
                         try {
@@ -438,13 +536,12 @@ class PluginManager(private val ctx: Context) {
             } catch (_: Throwable) {}
         }
 
+        // APIHolder init
         try {
             val holder = Class.forName("com.lagradost.cloudstream3.APIHolder")
             val inst = try {
                 holder.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
-            } catch (_: Throwable) {
-                null
-            }
+            } catch (_: Throwable) { null }
             for (m in holder.declaredMethods) {
                 if (m.name.equals("init", true)) {
                     try {
@@ -456,25 +553,97 @@ class PluginManager(private val ctx: Context) {
             }
         } catch (_: Throwable) {}
 
-        try {
-            val appCls = Class.forName("com.lagradost.cloudstream3.app")
-            val inst = try {
-                appCls.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
-            } catch (_: Throwable) {
-                null
-            }
-            for (m in appCls.declaredMethods) {
-                if (m.name.equals("init", true)) {
-                    try {
-                        m.isAccessible = true
-                        when (m.parameterCount) {
-                            0 -> m.invoke(inst)
-                            1 -> m.invoke(inst, context)
+        // app (NiceHttp) baseClient সেট করি
+        val niceHttp = findNiceHttpInstance()
+        if (niceHttp != null) {
+            try {
+                var set = false
+                var c: Class<*>? = niceHttp.javaClass
+                while (c != null && c != Any::class.java && !set) {
+                    for (f in c.declaredFields) {
+                        if (f.name.equals("baseClient", true) || f.name.equals("client", true)) {
+                            try {
+                                f.isAccessible = true
+                                f.set(niceHttp, App.httpClient)
+                                set = true
+                                break
+                            } catch (_: Throwable) {}
                         }
-                    } catch (_: Throwable) {}
+                    }
+                    for (m in c.declaredMethods) {
+                        if (m.name.equals("setBaseClient", true) && m.parameterCount == 1) {
+                            try {
+                                m.isAccessible = true
+                                if (m.parameterTypes[0].isAssignableFrom(OkHttpClient::class.java)) {
+                                    m.invoke(niceHttp, App.httpClient)
+                                    set = true
+                                    break
+                                }
+                            } catch (_: Throwable) {}
+                        }
+                    }
+                    c = c.superclass
                 }
-            }
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun findNiceHttpInstance(): Any? {
+        // 1) com.lagradost.cloudstream3.app
+        try {
+            val cls = Class.forName("com.lagradost.cloudstream3.app")
+            try {
+                return cls.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+            } catch (_: Throwable) {}
         } catch (_: Throwable) {}
+
+        // 2) top-level val app in *Kt classes
+        val ktClasses = listOf(
+            "com.lagradost.cloudstream3.AppKt",
+            "com.lagradost.cloudstream3.CloudstreamAppKt",
+            "com.lagradost.cloudstream3.MainActivityKt",
+            "com.lagradost.cloudstream3.NiceHttpKt"
+        )
+        for (kt in ktClasses) {
+            try {
+                val cls = Class.forName(kt)
+                for (m in cls.declaredMethods) {
+                    if (m.parameterCount == 0 && (m.name == "getApp" || m.name.equals("getApp", true))) {
+                        try {
+                            m.isAccessible = true
+                            val v = m.invoke(null)
+                            if (v != null) return v
+                        } catch (_: Throwable) {}
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        // 3) APIHolder / CommonActivity fields of type NiceHttp
+        val holders = listOf(
+            "com.lagradost.cloudstream3.APIHolder",
+            "com.lagradost.cloudstream3.CommonActivity",
+            "com.lagradost.cloudstream3.CloudstreamApp"
+        )
+        for (name in holders) {
+            try {
+                val cls = Class.forName(name)
+                val inst = try {
+                    cls.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+                } catch (_: Throwable) { null }
+                for (f in cls.declaredFields) {
+                    if (f.type.name.contains("NiceHttp")) {
+                        try {
+                            f.isAccessible = true
+                            val target = if (Modifier.isStatic(f.modifiers)) null else inst
+                            val v = f.get(target)
+                            if (v != null) return v
+                        } catch (_: Throwable) {}
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+        return null
     }
 
     private fun setPluginContext(plugin: BasePlugin, context: Context) {
@@ -492,27 +661,13 @@ class PluginManager(private val ctx: Context) {
         }
     }
 
-    private fun collectApisFromPlugin(plugin: BasePlugin) {
-        var c: Class<*>? = plugin.javaClass
-        while (c != null && c != Any::class.java) {
-            for (f in c.declaredFields) {
-                try {
-                    f.isAccessible = true
-                    addApiValues(f.get(plugin))
-                } catch (_: Throwable) {}
-            }
-            c = c.superclass
-        }
-    }
-
     private fun collectApisFromHolder() {
         try {
             val holder = Class.forName("com.lagradost.cloudstream3.APIHolder")
             val inst = try {
                 holder.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
-            } catch (_: Throwable) {
-                null
-            }
+            } catch (_: Throwable) { null }
+
             for (f in holder.declaredFields) {
                 if (f.name == "INSTANCE") continue
                 try {
@@ -520,6 +675,16 @@ class PluginManager(private val ctx: Context) {
                     val target = if (Modifier.isStatic(f.modifiers)) null else inst
                     addApiValues(f.get(target))
                 } catch (_: Throwable) {}
+            }
+            if (inst != null) {
+                for (m in holder.declaredMethods) {
+                    if (m.parameterCount == 0) {
+                        try {
+                            m.isAccessible = true
+                            addApiValues(m.invoke(inst))
+                        } catch (_: Throwable) {}
+                    }
+                }
             }
         } catch (_: Throwable) {}
     }
@@ -546,6 +711,7 @@ class PluginManager(private val ctx: Context) {
     }
 
     suspend fun searchAll(query: String) = coroutineScope {
+        ensureExtractors()
         val apis = mainApis.toList()
         if (apis.isEmpty()) return@coroutineScope emptyList()
         apis.map { api ->
@@ -564,19 +730,15 @@ class PluginManager(private val ctx: Context) {
 
     private fun httpGet(url: String): String? = try {
         val resp = http.newCall(
-            Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
+            Request.Builder().url(url).build()
         ).execute()
         resp.use { if (!it.isSuccessful) null else it.body?.string() }
-    } catch (_: Throwable) {
-        null
-    }
+    } catch (_: Throwable) { null }
 
     private fun httpGetBytes(url: String): ByteArray? = try {
         val resp = http.newCall(
-            Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
+            Request.Builder().url(url).build()
         ).execute()
         resp.use { if (!it.isSuccessful) null else it.body?.bytes() }
-    } catch (_: Throwable) {
-        null
-    }
+    } catch (_: Throwable) { null }
 }
