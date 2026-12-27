@@ -1,5 +1,6 @@
 package com.nexus.stream
 
+import android.app.Activity
 import android.content.Context
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.plugins.BasePlugin
@@ -55,9 +56,13 @@ class PluginManager(private val ctx: Context) {
     @Volatile var onUpdate: (() -> Unit)? = null
 
     init {
-        initCloudstreamContext()
+        initCloudstreamContext(ctx)
         loadSavedRepos()
         autoLoadDownloadedJars()
+    }
+
+    fun attachActivity(activity: Activity) {
+        initCloudstreamContext(activity)
     }
 
     fun allApis(): List<MainAPI> = mainApis.toList()
@@ -132,7 +137,7 @@ class PluginManager(private val ctx: Context) {
     private fun autoLoadDownloadedJars() {
         Thread {
             try {
-                initCloudstreamContext()
+                initCloudstreamContext(ctx)
                 val files = pluginsDir.listFiles { f -> f.extension == "jar" } ?: return@Thread
                 for (f in files) {
                     loadJarByScanning(f, f.nameWithoutExtension)
@@ -151,9 +156,7 @@ class PluginManager(private val ctx: Context) {
             val pluginListsArr = obj.optJSONArray("pluginLists")
             val plList = mutableListOf<String>()
             if (pluginListsArr != null) {
-                for (i in 0 until pluginListsArr.length()) {
-                    plList.add(pluginListsArr.getString(i))
-                }
+                for (i in 0 until pluginListsArr.length()) plList.add(pluginListsArr.getString(i))
             }
             val repo = RepoInfo(
                 url = norm,
@@ -181,10 +184,8 @@ class PluginManager(private val ctx: Context) {
     }
 
     suspend fun refreshAllRepos() = withContext(Dispatchers.IO) {
-        initCloudstreamContext()
-        for (r in repos.toList()) {
-            refreshRepo(r)
-        }
+        initCloudstreamContext(ctx)
+        for (r in repos.toList()) refreshRepo(r)
         onUpdate?.invoke()
     }
 
@@ -207,9 +208,7 @@ class PluginManager(private val ctx: Context) {
                     val p = arr.getJSONObject(i)
                     val tvTypes = mutableListOf<String>()
                     val tvArr = p.optJSONArray("tvTypes")
-                    if (tvArr != null) {
-                        for (k in 0 until tvArr.length()) tvTypes.add(tvArr.getString(k))
-                    }
+                    if (tvArr != null) for (k in 0 until tvArr.length()) tvTypes.add(tvArr.getString(k))
                     list.add(
                         PluginInfo(
                             repoUrl = repo.url,
@@ -236,7 +235,7 @@ class PluginManager(private val ctx: Context) {
 
     suspend fun downloadAndLoad(plugin: PluginInfo): Boolean = withContext(Dispatchers.IO) {
         try {
-            initCloudstreamContext()
+            initCloudstreamContext(ctx)
             val jar = jarFile(plugin.name, plugin.internalName)
             if (jar.exists()) {
                 jar.setWritable(true)
@@ -277,7 +276,7 @@ class PluginManager(private val ctx: Context) {
 
     private fun loadJarByScanning(jar: File, internalName: String): Boolean {
         return try {
-            initCloudstreamContext()
+            initCloudstreamContext(ctx)
             val loader = DexClassLoader(jar.absolutePath, pluginsDir.absolutePath, null, ctx.classLoader)
             val scanned = scanDexClasses(jar)
             val candidates = findClassCandidates(scanned, internalName)
@@ -401,7 +400,7 @@ class PluginManager(private val ctx: Context) {
             ((b[off + 2].toInt() and 0xFF) shl 16) or
             ((b[off + 3].toInt() and 0xFF) shl 24)
 
-    private fun initCloudstreamContext() {
+    private fun initCloudstreamContext(context: Context) {
         val contextClassNames = listOf(
             "com.lagradost.cloudstream3.CommonActivity",
             "com.lagradost.cloudstream3.CommonActivity\$Companion",
@@ -416,20 +415,22 @@ class PluginManager(private val ctx: Context) {
                     null
                 }
                 for (f in cls.declaredFields) {
-                    if (Context::class.java.isAssignableFrom(f.type)) {
-                        try {
-                            f.isAccessible = true
-                            val target = if (Modifier.isStatic(f.modifiers)) null else inst
-                            f.set(target, ctx)
-                        } catch (_: Throwable) {}
-                    }
+                    try {
+                        f.isAccessible = true
+                        val target = if (Modifier.isStatic(f.modifiers)) null else inst
+                        if (Activity::class.java.isAssignableFrom(f.type) && context is Activity) {
+                            f.set(target, context)
+                        } else if (Context::class.java.isAssignableFrom(f.type)) {
+                            f.set(target, context)
+                        }
+                    } catch (_: Throwable) {}
                 }
                 for (m in cls.declaredMethods) {
-                    if ((m.name == "setContext" || m.name == "init") && m.parameterCount == 1) {
+                    if ((m.name == "setContext" || m.name == "setActivity" || m.name == "init") && m.parameterCount == 1) {
                         try {
                             m.isAccessible = true
-                            if (m.parameterTypes[0].isAssignableFrom(Context::class.java)) {
-                                m.invoke(inst, ctx)
+                            if (m.parameterTypes[0].isAssignableFrom(context.javaClass)) {
+                                m.invoke(inst, context)
                             }
                         } catch (_: Throwable) {}
                     }
@@ -449,7 +450,7 @@ class PluginManager(private val ctx: Context) {
                     try {
                         m.isAccessible = true
                         if (m.parameterCount == 0) m.invoke(inst)
-                        else if (m.parameterCount == 1) m.invoke(inst, ctx)
+                        else if (m.parameterCount == 1) m.invoke(inst, context)
                     } catch (_: Throwable) {}
                 }
             }
@@ -468,7 +469,7 @@ class PluginManager(private val ctx: Context) {
                         m.isAccessible = true
                         when (m.parameterCount) {
                             0 -> m.invoke(inst)
-                            1 -> m.invoke(inst, ctx)
+                            1 -> m.invoke(inst, context)
                         }
                     } catch (_: Throwable) {}
                 }
@@ -563,10 +564,7 @@ class PluginManager(private val ctx: Context) {
 
     private fun httpGet(url: String): String? = try {
         val resp = http.newCall(
-            Request.Builder()
-                .url(url)
-                .header("User-Agent", "Mozilla/5.0")
-                .build()
+            Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
         ).execute()
         resp.use { if (!it.isSuccessful) null else it.body?.string() }
     } catch (_: Throwable) {
@@ -575,10 +573,7 @@ class PluginManager(private val ctx: Context) {
 
     private fun httpGetBytes(url: String): ByteArray? = try {
         val resp = http.newCall(
-            Request.Builder()
-                .url(url)
-                .header("User-Agent", "Mozilla/5.0")
-                .build()
+            Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
         ).execute()
         resp.use { if (!it.isSuccessful) null else it.body?.bytes() }
     } catch (_: Throwable) {
