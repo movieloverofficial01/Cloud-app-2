@@ -1,27 +1,22 @@
 package com.nexus.stream
 
 import android.app.Application
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 import java.io.File
 
 class App : Application() {
     lateinit var pluginManager: PluginManager
         private set
 
-    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-
     override fun onCreate() {
         super.onCreate()
         File(filesDir, "plugins").mkdirs()
         pluginManager = PluginManager(this)
+    }
 
-        scope.launch {
-            pluginManager.loadRepo(
-                "https://raw.githubusercontent.com/recloudstream/cloudstream-extensions/builds/repo.json"
-            )
-        }
+    companion object {
+        val DEFAULT_REPOS = listOf(
+            "https://raw.githubusercontent.com/recloudstream/cloudstream-extensions/builds/repo.json",
+            "https://raw.githubusercontent.com/recloudstream/extensions/builds/repo.json"
+        )
     }
 }
