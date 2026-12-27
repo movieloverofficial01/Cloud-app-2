@@ -22,6 +22,12 @@ class MainActivity : AppCompatActivity() {
     private val adapter = SearchAdapter()
     private var autoLoadDone = false
 
+    private data class PlayableLink(
+        val url: String,
+        val referer: String?,
+        val headers: HashMap<String, String>
+    )
+
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     override fun onCreate(b: Bundle?) {
@@ -161,39 +167,39 @@ class MainActivity : AppCompatActivity() {
             val preferred = apis.filter { it.name == item.apiName }
             val candidates = (preferred + apis.filterNot { it.name == item.apiName }).distinct()
 
-            var launched = false
+            var foundLink: PlayableLink? = null
+
             for (api in candidates) {
-                if (launched) break
-                val found = withTimeoutOrNull(15000L) {
-                    var result: Triple<String, String?, HashMap<String, String>>? = null
+                if (foundLink != null) break
+                foundLink = withTimeoutOrNull(15000L) {
+                    var localLink: PlayableLink? = null
                     try {
                         api.loadLinks(item.url, false, {}) { link ->
-                            if (result == null) {
-                                val data = extractLinkData(link)
-                                if (!data.first.isNullOrBlank()) result = data
+                            if (localLink == null) {
+                                val extracted = extractLinkData(link)
+                                if (extracted != null) localLink = extracted
                             }
                         }
                     } catch (_: Throwable) {}
-                    result
-                }
-                if (found != null && !launched) {
-                    launched = true
-                    val (url, referer, headers) = found
-                    startActivity(Intent(this@MainActivity, PlayerActivity::class.java).apply {
-                        putExtra("url", url)
-                        putExtra("referer", referer)
-                        putExtra("headers", headers)
-                        putExtra("title", item.name)
-                    })
+                    localLink
                 }
             }
-            if (!launched) {
+
+            val link = foundLink
+            if (link != null) {
+                startActivity(Intent(this@MainActivity, PlayerActivity::class.java).apply {
+                    putExtra("url", link.url)
+                    putExtra("referer", link.referer)
+                    putExtra("headers", link.headers)
+                    putExtra("title", item.name)
+                })
+            } else {
                 status.text = "No playable links found for ${item.name}"
             }
         }
     }
 
-    private fun extractLinkData(link: Any): Triple<String?, String?, HashMap<String, String>> {
+    private fun extractLinkData(link: Any): PlayableLink? {
         var url: String? = null
         var referer: String? = null
         val headers = HashMap<String, String>()
@@ -205,6 +211,8 @@ class MainActivity : AppCompatActivity() {
                 url = link.javaClass.getDeclaredField("url").apply { isAccessible = true }.get(link) as? String
             } catch (_: Throwable) {}
         }
+
+        if (url.isNullOrBlank()) return null
 
         try {
             referer = link.javaClass.getMethod("getReferer").invoke(link) as? String
@@ -229,6 +237,6 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Throwable) {}
         }
 
-        return Triple(url, referer, headers)
+        return PlayableLink(url, referer, headers)
     }
 }
