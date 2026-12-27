@@ -9,6 +9,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -25,8 +26,28 @@ class PluginManager(private val ctx: Context) {
     private val mainApis = CopyOnWriteArrayList<MainAPI>()
     private val logs = CopyOnWriteArrayList<String>()
 
+    private val resolvedFile = File(ctx.filesDir, "resolved_classes.json")
+    private val resolvedClasses = mutableMapOf<String, String>()
+
     @Volatile var onUpdate: (() -> Unit)? = null
     @Volatile var onLog: ((String) -> Unit)? = null
+
+    init {
+        currentInstance = this
+        loadResolved()
+    }
+
+    companion object {
+        @Volatile
+        private var currentInstance: PluginManager? = null
+        private val globalCrashes = CopyOnWriteArrayList<String>()
+
+        fun recordGlobalCrash(msg: String) {
+            globalCrashes.add(msg)
+            if (globalCrashes.size > 50) globalCrashes.removeAt(0)
+            currentInstance?.log(msg)
+        }
+    }
 
     fun apiCount() = mainApis.size
     fun pluginCount() = loadedNames.size
@@ -39,10 +60,32 @@ class PluginManager(private val ctx: Context) {
         onLog?.invoke(msg)
     }
 
-    suspend fun loadRepo(repoUrl: String) = withContext(Dispatchers.IO) {
+    private fun loadResolved() {
+        try {
+            if (resolvedFile.exists()) {
+                val obj = JSONObject(resolvedFile.readText())
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    resolvedClasses[k] = obj.optString(k)
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun saveResolved(displayName: String, className: String) {
+        resolvedClasses[displayName] = className
+        try {
+            val obj = JSONObject()
+            for ((k, v) in resolvedClasses) obj.put(k, v)
+            resolvedFile.writeText(obj.toString())
+        } catch (_: Throwable) {}
+    }
+
+    suspend fun loadRepo(repoUrl: String, filter: String = "") = withContext(Dispatchers.IO) {
         log("Repo: $repoUrl")
         try {
-            initApiHolder()
+            initCloudstreamContext()
             val body = httpGet(repoUrl)
             if (body == null) {
                 log("Repo load failed")
@@ -55,7 +98,7 @@ class PluginManager(private val ctx: Context) {
                 return@withContext
             }
             for (i in 0 until lists.length()) {
-                loadPluginList(lists.getString(i))
+                loadPluginList(lists.getString(i), filter)
             }
         } catch (t: Throwable) {
             log("Repo err: ${t.javaClass.simpleName}: ${t.message}")
@@ -64,14 +107,41 @@ class PluginManager(private val ctx: Context) {
         }
     }
 
-    private suspend fun loadPluginList(url: String) = withContext(Dispatchers.IO) {
+    private suspend fun loadPluginList(url: String, filter: String) = withContext(Dispatchers.IO) {
         log("Plugin list...")
         try {
             val body = httpGet(url) ?: return@withContext
             val arr = JSONArray(body)
             log("Found ${arr.length()} plugins")
-            for (i in 0 until arr.length()) {
-                val p = arr.getJSONObject(i)
+
+            val tokens = filter.split(',', ' ', ';')
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+
+            val selected = mutableListOf<JSONObject>()
+            if (tokens.isEmpty()) {
+                for (i in 0 until minOf(arr.length(), 8)) {
+                    selected.add(arr.getJSONObject(i))
+                }
+            } else {
+                for (i in 0 until arr.length()) {
+                    val p = arr.getJSONObject(i)
+                    val name = p.optString("name", "").lowercase()
+                    val internal = p.optString("internalName", "").lowercase()
+                    if (tokens.any { name.contains(it) || internal.contains(it) }) {
+                        selected.add(p)
+                        if (selected.size >= 15) break
+                    }
+                }
+                if (selected.isEmpty()) {
+                    for (i in 0 until minOf(arr.length(), 5)) {
+                        selected.add(arr.getJSONObject(i))
+                    }
+                }
+            }
+
+            log("Loading ${selected.size} / ${arr.length()} plugins")
+            for (p in selected) {
                 val jarUrl = p.optString("url")
                 val internalName = p.optString("internalName")
                 val displayName = p.optString("name", internalName)
@@ -96,9 +166,7 @@ class PluginManager(private val ctx: Context) {
 
             if (jar.exists()) {
                 jar.setWritable(true)
-                if (jar.length() < 1000 || scanDexClasses(jar).isEmpty()) {
-                    jar.delete()
-                }
+                if (jar.length() < 1000) jar.delete()
             }
 
             if (!jar.exists()) {
@@ -113,9 +181,13 @@ class PluginManager(private val ctx: Context) {
             jar.setReadOnly()
 
             val loader = DexClassLoader(jar.absolutePath, dir.absolutePath, null, ctx.classLoader)
-            val candidates = findClassCandidates(jar, internalName)
 
-            for (className in candidates) {
+            val candidates = mutableListOf<String>()
+            val cached = resolvedClasses[displayName]
+            if (!cached.isNullOrBlank()) candidates.add(cached)
+            candidates.addAll(findClassCandidates(jar, internalName))
+
+            for (className in candidates.distinct()) {
                 try {
                     val clazz = loader.loadClass(className)
 
@@ -125,6 +197,7 @@ class PluginManager(private val ctx: Context) {
                         plugin.load()
                         plugins[displayName] = plugin
                         loadedNames.add(displayName)
+                        saveResolved(displayName, className)
                         collectApisFromHolder()
                         collectApisFromPlugin(plugin)
                         log("OK: $displayName -> ${clazz.name} (APIs: ${mainApis.size})")
@@ -135,6 +208,7 @@ class PluginManager(private val ctx: Context) {
                         val api = clazz.getDeclaredConstructor().newInstance() as MainAPI
                         addApi(api)
                         loadedNames.add(displayName)
+                        saveResolved(displayName, className)
                         log("OK(MainAPI): $displayName -> ${clazz.name}")
                         return
                     }
@@ -142,10 +216,59 @@ class PluginManager(private val ctx: Context) {
                 }
             }
 
-            log("FAIL $displayName: no matching class in jar")
+            log("FAIL $displayName: no matching class")
         } catch (t: Throwable) {
             log("FAIL $displayName: ${t.javaClass.simpleName}: ${t.message}")
         }
+    }
+
+    private fun initCloudstreamContext() {
+        val classes = listOf(
+            "com.lagradost.cloudstream3.CommonActivity",
+            "com.lagradost.cloudstream3.APIHolder",
+            "com.lagradost.cloudstream3.CloudstreamApp"
+        )
+        for (name in classes) {
+            try {
+                val cls = Class.forName(name)
+                val instance = try {
+                    cls.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+                } catch (_: Throwable) {
+                    null
+                }
+                for (f in cls.declaredFields) {
+                    try {
+                        f.isAccessible = true
+                        val isStatic = Modifier.isStatic(f.modifiers)
+                        val target = if (isStatic) null else instance
+                        if (Context::class.java.isAssignableFrom(f.type)) {
+                            f.set(target, ctx)
+                        } else if (android.app.Activity::class.java.isAssignableFrom(f.type) && ctx is android.app.Activity) {
+                            f.set(target, ctx)
+                        }
+                    } catch (_: Throwable) {}
+                }
+            } catch (_: Throwable) {}
+        }
+        try {
+            val holder = Class.forName("com.lagradost.cloudstream3.APIHolder")
+            val inst = try {
+                holder.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+            } catch (_: Throwable) {
+                null
+            }
+            for (m in holder.declaredMethods) {
+                if (m.name.equals("init", true)) {
+                    try {
+                        m.isAccessible = true
+                        when (m.parameterCount) {
+                            0 -> m.invoke(inst)
+                            1 -> m.invoke(inst, ctx)
+                        }
+                    } catch (_: Throwable) {}
+                }
+            }
+        } catch (_: Throwable) {}
     }
 
     private fun findClassCandidates(jar: File, internalName: String): List<String> {
@@ -154,48 +277,29 @@ class PluginManager(private val ctx: Context) {
         result.add("com.lagradost.$internalName")
         result.add("com.lagradost.${internalName}Plugin")
         result.add("${internalName}Plugin")
-        result.add("com.lagradost.plugins.$internalName")
-
-        val scanned = scanDexClasses(jar)
-        val sorted = scanned.sortedByDescending { cls ->
-            when {
-                cls == internalName -> 100
-                cls.endsWith(".$internalName") -> 95
-                cls.endsWith("${internalName}Plugin") -> 90
-                cls.contains(internalName) -> 70
-                cls.endsWith("Plugin") -> 50
-                !cls.contains('$') -> 20
-                else -> 0
-            }
-        }
-        result.addAll(sorted.take(60))
+        result.addAll(scanDexCandidates(jar, internalName))
         return result.toList()
     }
 
-    private fun scanDexClasses(jar: File): List<String> {
-        val classes = LinkedHashSet<String>()
+    private fun scanDexCandidates(jar: File, internalName: String): List<String> {
+        val out = LinkedHashSet<String>()
+        val needle = internalName.lowercase()
         try {
             ZipFile(jar).use { zip ->
-                val entries = zip.entries().toList()
+                val entries = zip.entries().asSequence()
                     .filter { it.name.endsWith(".dex") }
-                    .sortedBy { it.name }
+                    .toList()
                 for (entry in entries) {
                     val bytes = zip.getInputStream(entry).readBytes()
-                    parseDexClasses(bytes, classes)
+                    parseDexClassNamesLowMem(bytes, needle, out)
+                    if (out.size >= 30) break
                 }
             }
-        } catch (_: Throwable) {
-            try {
-                val bytes = jar.readBytes()
-                if (bytes.size > 112 && bytes[0].toInt() == 'd'.code) {
-                    parseDexClasses(bytes, classes)
-                }
-            } catch (_: Throwable) {}
-        }
-        return classes.toList()
+        } catch (_: Throwable) {}
+        return out.toList()
     }
 
-    private fun parseDexClasses(dex: ByteArray, out: MutableSet<String>) {
+    private fun parseDexClassNamesLowMem(dex: ByteArray, needleLower: String, out: MutableSet<String>) {
         if (dex.size < 112) return
         val stringIdsSize = readIntLE(dex, 56)
         val stringIdsOff = readIntLE(dex, 60)
@@ -212,18 +316,33 @@ class PluginManager(private val ctx: Context) {
                 b = dex[pos].toInt() and 0xFF
             }
             pos++
+            if (pos >= dex.size) continue
+            if (dex[pos].toInt() != 'L'.code) continue
 
-            val sb = StringBuilder()
-            while (pos < dex.size) {
-                val c = dex[pos].toInt() and 0xFF
-                if (c == 0) break
-                sb.append(c.toChar())
-                pos++
+            var end = pos
+            while (end < dex.size && dex[end].toInt() != 0) end++
+            if (end <= pos + 2 || dex[end - 1].toInt() != ';'.code) continue
+
+            val len = end - pos
+            if (len > 250) continue
+
+            val sb = StringBuilder(len)
+            var j = pos
+            while (j < end) {
+                sb.append(dex[j].toInt().toChar())
+                j++
             }
-            val raw = sb.toString()
-            if (raw.length > 2 && raw[0] == 'L' && raw[raw.length - 1] == ';') {
-                val cls = raw.substring(1, raw.length - 1).replace('/', '.')
-                out.add(cls)
+            val cls = sb.toString()
+            val lower = cls.lowercase()
+            if (lower.contains("plugin") ||
+                lower.contains("provider") ||
+                lower.contains("mainapi") ||
+                lower.contains(needleLower) ||
+                lower.contains("api")
+            ) {
+                val dotted = cls.substring(1, cls.length - 1).replace('/', '.')
+                out.add(dotted)
+                if (out.size >= 30) return
             }
         }
     }
@@ -234,27 +353,6 @@ class PluginManager(private val ctx: Context) {
             ((b[off + 2].toInt() and 0xFF) shl 16) or
             ((b[off + 3].toInt() and 0xFF) shl 24)
 
-    private fun initApiHolder() {
-        try {
-            val holder = Class.forName("com.lagradost.cloudstream3.APIHolder")
-            val instance = try {
-                holder.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
-            } catch (_: Throwable) { null }
-
-            for (m in holder.declaredMethods) {
-                if (m.name.equals("init", true)) {
-                    try {
-                        m.isAccessible = true
-                        when (m.parameterCount) {
-                            0 -> m.invoke(instance)
-                            1 -> m.invoke(instance, ctx)
-                        }
-                    } catch (_: Throwable) {}
-                }
-            }
-        } catch (_: Throwable) {}
-    }
-
     private fun setPluginContext(plugin: BasePlugin, context: Context) {
         var c: Class<*>? = plugin.javaClass
         while (c != null && c != Any::class.java) {
@@ -263,17 +361,6 @@ class PluginManager(private val ctx: Context) {
                     try {
                         f.isAccessible = true
                         f.set(plugin, context)
-                    } catch (_: Throwable) {}
-                }
-            }
-            for (m in c.declaredMethods) {
-                if ((m.name == "setContext" || m.name == "init") && m.parameterCount == 1) {
-                    try {
-                        val pt = m.parameterTypes[0]
-                        if (pt.isAssignableFrom(Context::class.java)) {
-                            m.isAccessible = true
-                            m.invoke(plugin, context)
-                        }
                     } catch (_: Throwable) {}
                 }
             }
@@ -299,8 +386,9 @@ class PluginManager(private val ctx: Context) {
             val holder = Class.forName("com.lagradost.cloudstream3.APIHolder")
             val instance = try {
                 holder.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
-            } catch (_: Throwable) { null }
-
+            } catch (_: Throwable) {
+                null
+            }
             for (f in holder.declaredFields) {
                 if (f.name == "INSTANCE") continue
                 try {
@@ -352,7 +440,9 @@ class PluginManager(private val ctx: Context) {
         apis.map { api ->
             async(Dispatchers.IO) {
                 try {
-                    api.search(query) ?: emptyList()
+                    withTimeoutOrNull(12000L) {
+                        api.search(query) ?: emptyList()
+                    } ?: emptyList()
                 } catch (_: Throwable) {
                     emptyList()
                 }
