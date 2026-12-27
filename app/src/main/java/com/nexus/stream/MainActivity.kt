@@ -18,7 +18,6 @@ import com.lagradost.cloudstream3.SearchResponse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 class MainActivity : AppCompatActivity() {
     private lateinit var pm: PluginManager
@@ -33,7 +32,17 @@ class MainActivity : AppCompatActivity() {
     private var globalExtQuery = ""
     private var statusText = ""
 
-    private val defaultRepo = "https://raw.githubusercontent.com/phisher98/cloudstream-extensions-phisher/refs/heads/builds/repo.json"
+    private val defaultRepo =
+        "https://raw.githubusercontent.com/phisher98/cloudstream-extensions-phisher/refs/heads/builds/repo.json"
+
+    private data class PlayableLink(
+        val url: String,
+        val referer: String?,
+        val headers: HashMap<String, String>,
+        val name: String,
+        val source: String,
+        val quality: String
+    )
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun bg(color: Int, radiusDp: Int = 12): GradientDrawable =
@@ -45,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         pm = (application as App).pluginManager
+        pm.attachActivity(this)
         pm.onUpdate = { runOnUiThread { render() } }
 
         searchAdapter = SearchAdapter()
@@ -121,9 +131,22 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(8))
         }
-        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        header.addView(TextView(this).apply { text = "←"; textSize = 24f; setTextColor(Color.WHITE); setPadding(0, 0, dp(12), 0) })
-        header.addView(TextView(this).apply { text = "Extensions"; textSize = 24f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD) }, LinearLayout.LayoutParams(0, -2, 1f))
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "←"
+            textSize = 24f
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, dp(12), 0)
+        })
+        header.addView(TextView(this).apply {
+            text = "Extensions"
+            textSize = 24f
+            setTextColor(Color.WHITE)
+            setTypeface(null, Typeface.BOLD)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
         container.addView(header)
 
         val searchBox = EditText(this).apply {
@@ -136,7 +159,9 @@ class MainActivity : AppCompatActivity() {
             setText(globalExtQuery)
             addTextChangedListener(simpleWatcher { s -> globalExtQuery = s; render() })
         }
-        container.addView(searchBox, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12); bottomMargin = dp(8) })
+        container.addView(searchBox, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(12); bottomMargin = dp(8)
+        })
 
         val scroll = ScrollView(this)
         val listLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -165,10 +190,25 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(progress, LinearLayout.LayoutParams(-1, dp(8)).apply { topMargin = dp(8) })
 
-        val summaryRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0) }
-        summaryRow.addView(TextView(this).apply { text = "● Downloaded: $downloaded"; setTextColor(Color.WHITE); textSize = 12f }, LinearLayout.LayoutParams(0, -2, 1f))
-        summaryRow.addView(TextView(this).apply { text = "● Disabled: 0"; setTextColor(Color.WHITE); textSize = 12f }, LinearLayout.LayoutParams(0, -2, 1f))
-        summaryRow.addView(TextView(this).apply { text = "● Not downloaded: $notDownloaded"; setTextColor(Color.parseColor("#AAAAAA")); textSize = 12f }, LinearLayout.LayoutParams(0, -2, 1f))
+        val summaryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        summaryRow.addView(TextView(this).apply {
+            text = "● Downloaded: $downloaded"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        summaryRow.addView(TextView(this).apply {
+            text = "● Disabled: 0"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        summaryRow.addView(TextView(this).apply {
+            text = "● Not downloaded: $notDownloaded"
+            setTextColor(Color.parseColor("#AAAAAA"))
+            textSize = 12f
+        }, LinearLayout.LayoutParams(0, -2, 1f))
         container.addView(summaryRow)
 
         if (statusText.isNotBlank()) {
@@ -202,10 +242,23 @@ class MainActivity : AppCompatActivity() {
         val textCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val downloaded = pm.downloadedCountForRepo(repo.url)
         val total = repo.totalPlugins.coerceAtLeast(downloaded)
-        textCol.addView(TextView(this).apply { text = repo.name; setTextColor(Color.WHITE); textSize = 17f })
-        textCol.addView(TextView(this).apply { text = "Downloaded: $downloaded/$total"; setTextColor(Color.WHITE); textSize = 13f; setPadding(0, dp(2), 0, dp(2)) })
+        textCol.addView(TextView(this).apply {
+            text = repo.name
+            setTextColor(Color.WHITE)
+            textSize = 17f
+        })
+        textCol.addView(TextView(this).apply {
+            text = "Downloaded: $downloaded/$total"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setPadding(0, dp(2), 0, dp(2))
+        })
         if (repo.description.isNotBlank()) {
-            textCol.addView(TextView(this).apply { text = repo.description; setTextColor(Color.parseColor("#999999")); textSize = 12f })
+            textCol.addView(TextView(this).apply {
+                text = repo.description
+                setTextColor(Color.parseColor("#999999"))
+                textSize = 12f
+            })
         }
         row.addView(textCol, LinearLayout.LayoutParams(0, -2, 1f))
 
@@ -227,12 +280,23 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(16), dp(12), dp(8))
         }
-        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         header.addView(TextView(this).apply {
-            text = "←"; textSize = 24f; setTextColor(Color.WHITE); setPadding(0, 0, dp(12), 0)
+            text = "←"
+            textSize = 24f
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, dp(12), 0)
             setOnClickListener { openedRepoUrl = null; render() }
         })
-        header.addView(TextView(this).apply { text = repo?.name ?: "Repository"; textSize = 20f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD) }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(TextView(this).apply {
+            text = repo?.name ?: "Repository"
+            textSize = 20f
+            setTextColor(Color.WHITE)
+            setTypeface(null, Typeface.BOLD)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
         container.addView(header)
 
         val searchBox = EditText(this).apply {
@@ -245,7 +309,9 @@ class MainActivity : AppCompatActivity() {
             setText(repoFilterQuery)
             addTextChangedListener(simpleWatcher { s -> repoFilterQuery = s; render() })
         }
-        container.addView(searchBox, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12); bottomMargin = dp(8) })
+        container.addView(searchBox, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(12); bottomMargin = dp(8)
+        })
 
         val chipsScroll = HorizontalScrollView(this)
         val chipsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -273,7 +339,11 @@ class MainActivity : AppCompatActivity() {
         val scroll = ScrollView(this)
         val listLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         if (filtered.isEmpty()) {
-            listLayout.addView(TextView(this).apply { text = "কোনো প্লাগিন নেই (অথবা লোড হচ্ছে...)"; setTextColor(Color.GRAY); setPadding(dp(8), dp(24), dp(8), dp(8)) })
+            listLayout.addView(TextView(this).apply {
+                text = "কোনো প্লাগিন নেই (অথবা লোড হচ্ছে...)"
+                setTextColor(Color.GRAY)
+                setPadding(dp(8), dp(24), dp(8), dp(8))
+            })
         }
         for (p in filtered) listLayout.addView(buildPluginRow(p))
         scroll.addView(listLayout)
@@ -291,18 +361,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildPluginRow(p: PluginInfo): View {
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(12), dp(4), dp(12)) }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(12), dp(4), dp(12))
+        }
         val icon = ImageView(this)
         ImageUtils.load(p.iconUrl, p.name, icon)
         row.addView(icon, LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(12) })
 
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        col.addView(TextView(this).apply { text = p.name; setTextColor(Color.WHITE); textSize = 16f })
+        col.addView(TextView(this).apply {
+            text = p.name
+            setTextColor(Color.WHITE)
+            textSize = 16f
+        })
         val flag = languageFlag(p.language)
         val ver = if (p.version > 0) "v${p.version}" else ""
         val size = if (p.sizeKb > 0) "${p.sizeKb} kB" else ""
-        col.addView(TextView(this).apply { text = listOf(flag, ver, size).filter { it.isNotBlank() }.joinToString("  "); setTextColor(Color.parseColor("#CCCCCC")); textSize = 12f })
-        if (p.description.isNotBlank()) col.addView(TextView(this).apply { text = p.description; setTextColor(Color.parseColor("#888888")); textSize = 12f })
+        col.addView(TextView(this).apply {
+            text = listOf(flag, ver, size).filter { it.isNotBlank() }.joinToString("  ")
+            setTextColor(Color.parseColor("#CCCCCC"))
+            textSize = 12f
+        })
+        if (p.description.isNotBlank()) {
+            col.addView(TextView(this).apply {
+                text = p.description
+                setTextColor(Color.parseColor("#888888"))
+                textSize = 12f
+            })
+        }
         row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
 
         val downloaded = pm.isDownloaded(p)
@@ -367,15 +455,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderHomeTab() {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(16), dp(16), dp(16)) }
-        box.addView(TextView(this).apply { text = "Nexus Stream"; setTextColor(Color.WHITE); textSize = 24f; setTypeface(null, Typeface.BOLD) })
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+        box.addView(TextView(this).apply {
+            text = "Nexus Stream"
+            setTextColor(Color.WHITE)
+            textSize = 24f
+            setTypeface(null, Typeface.BOLD)
+        })
         box.addView(TextView(this).apply {
             text = "Installed APIs: ${pm.apiCount()} ${if (pm.apiNames().isNotEmpty()) "-> " + pm.apiNames().joinToString(", ") else ""}"
             setTextColor(Color.parseColor("#7CFC00"))
             setPadding(0, dp(12), 0, dp(12))
         })
-        box.addView(Button(this).apply { text = "Go to Extensions"; setOnClickListener { currentTab = "ext"; render() } })
-        box.addView(Button(this).apply { text = "Go to Search"; setOnClickListener { currentTab = "search"; render() } })
+        box.addView(Button(this).apply {
+            text = "Go to Extensions"
+            setOnClickListener { currentTab = "ext"; render() }
+        })
+        box.addView(Button(this).apply {
+            text = "Go to Search"
+            setOnClickListener { currentTab = "search"; render() }
+        })
         contentContainer.addView(box)
     }
 
@@ -385,7 +487,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(12), dp(12), dp(12))
         }
 
-        // API status line
         val apiStatus = TextView(this).apply {
             val names = pm.apiNames()
             text = if (names.isEmpty())
@@ -426,19 +527,41 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderDownloadsTab() {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(16), dp(16), dp(16)) }
-        box.addView(TextView(this).apply { text = "Downloads"; setTextColor(Color.WHITE); textSize = 22f })
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+        box.addView(TextView(this).apply {
+            text = "Downloads"
+            setTextColor(Color.WHITE)
+            textSize = 22f
+        })
         box.addView(Button(this).apply {
             text = "Open Android Downloads"
-            setOnClickListener { try { startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)) } catch (_: Throwable) {} }
+            setOnClickListener {
+                try {
+                    startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS))
+                } catch (_: Throwable) {}
+            }
         })
         contentContainer.addView(box)
     }
 
     private fun renderSimpleTab(title: String, desc: String) {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(16), dp(16), dp(16)) }
-        box.addView(TextView(this).apply { text = title; setTextColor(Color.WHITE); textSize = 22f })
-        box.addView(TextView(this).apply { text = desc; setTextColor(Color.GRAY); setPadding(0, dp(12), 0, 0) })
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+        box.addView(TextView(this).apply {
+            text = title
+            setTextColor(Color.WHITE)
+            textSize = 22f
+        })
+        box.addView(TextView(this).apply {
+            text = desc
+            setTextColor(Color.GRAY)
+            setPadding(0, dp(12), 0, 0)
+        })
         contentContainer.addView(box)
     }
 
@@ -466,54 +589,94 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private data class PlayableLink(val url: String, val referer: String?, val headers: HashMap<String, String>)
-
     private fun onResultClick(item: SearchResponse) {
         lifecycleScope.launch {
+            statusText = "Loading links: ${item.name}..."
             val apis = pm.allApis()
-            if (apis.isEmpty()) return@launch
+            if (apis.isEmpty()) {
+                Toast.makeText(this@MainActivity, "কোনো API লোড নেই", Toast.LENGTH_LONG).show()
+                return@launch
+            }
             val preferred = apis.filter { it.name == item.apiName }
             val candidates = (preferred + apis.filterNot { it.name == item.apiName }).distinct()
-            var found: PlayableLink? = null
+
+            val foundLinks = mutableListOf<PlayableLink>()
+            var lastError: String? = null
+
             for (api in candidates) {
-                if (found != null) break
-                found = withTimeoutOrNull(15000L) {
-                    var local: PlayableLink? = null
+                if (foundLinks.isNotEmpty()) break
+                val (links, err) = withContext(Dispatchers.IO) {
+                    val collected = java.util.Collections.synchronizedList(mutableListOf<PlayableLink>())
+                    var errorMsg: String? = null
                     try {
                         api.loadLinks(item.url, false, {}) { link ->
-                            if (local == null) {
-                                val d = extractLinkData(link)
-                                if (d != null) local = d
-                            }
+                            try {
+                                val url = link.url
+                                if (url.isNotBlank()) {
+                                    val h = HashMap<String, String>()
+                                    link.headers?.forEach { (k, v) -> h[k] = v }
+                                    val playable = PlayableLink(
+                                        url = url,
+                                        referer = link.referer,
+                                        headers = h,
+                                        name = link.name ?: "",
+                                        source = link.source ?: "",
+                                        quality = link.quality?.toString() ?: ""
+                                    )
+                                    if (collected.none { it.url == url }) collected.add(playable)
+                                }
+                            } catch (_: Throwable) {}
                         }
-                    } catch (_: Throwable) {}
-                    local
+                    } catch (t: Throwable) {
+                        errorMsg = "${api.name}: ${t.javaClass.simpleName}: ${t.message}"
+                    }
+                    if (collected.isEmpty()) {
+                        val start = System.currentTimeMillis()
+                        while (collected.isEmpty() && System.currentTimeMillis() - start < 5000) {
+                            try { Thread.sleep(150) } catch (_: InterruptedException) { break }
+                        }
+                    }
+                    Pair(collected.toList(), errorMsg)
+                }
+                if (err != null) lastError = err
+                if (links.isNotEmpty()) {
+                    foundLinks.addAll(links)
+                    break
                 }
             }
-            if (found != null) {
-                startActivity(Intent(this@MainActivity, PlayerActivity::class.java).apply {
-                    putExtra("url", found!!.url)
-                    putExtra("referer", found!!.referer)
-                    putExtra("headers", found!!.headers)
-                })
+
+            if (foundLinks.isEmpty()) {
+                val msg = lastError ?: pm.errors().lastOrNull() ?: "কোনো লিংক পাওয়া যায়নি"
+                Toast.makeText(this@MainActivity, "No playable link found: $msg", Toast.LENGTH_LONG).show()
+                statusText = "No links: $msg"
+                return@launch
+            }
+
+            if (foundLinks.size == 1) {
+                openPlayer(foundLinks[0])
             } else {
-                Toast.makeText(this@MainActivity, "No playable link found", Toast.LENGTH_SHORT).show()
+                val labels = foundLinks.mapIndexed { idx, l ->
+                    val q = if (l.quality.isNotBlank()) " [${l.quality}]" else ""
+                    val title = l.name.ifBlank { l.source.ifBlank { "Link ${idx + 1}" } }
+                    "$title$q"
+                }.toTypedArray()
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Select link: ${item.name}")
+                    .setItems(labels) { _, which ->
+                        openPlayer(foundLinks[which])
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
             }
         }
     }
 
-    private fun extractLinkData(link: Any): PlayableLink? {
-        var url: String? = null
-        var referer: String? = null
-        val headers = HashMap<String, String>()
-        try { url = link.javaClass.getMethod("getUrl").invoke(link) as? String } catch (_: Throwable) {}
-        if (url.isNullOrBlank()) return null
-        try { referer = link.javaClass.getMethod("getReferer").invoke(link) as? String } catch (_: Throwable) {}
-        try {
-            val h = link.javaClass.getMethod("getHeaders").invoke(link)
-            if (h is Map<*, *>) for ((k, v) in h) if (k != null && v != null) headers[k.toString()] = v.toString()
-        } catch (_: Throwable) {}
-        return PlayableLink(url, referer, headers)
+    private fun openPlayer(link: PlayableLink) {
+        startActivity(Intent(this@MainActivity, PlayerActivity::class.java).apply {
+            putExtra("url", link.url)
+            putExtra("referer", link.referer)
+            putExtra("headers", link.headers)
+        })
     }
 
     private fun simpleWatcher(onChange: (String) -> Unit) = object : android.text.TextWatcher {
