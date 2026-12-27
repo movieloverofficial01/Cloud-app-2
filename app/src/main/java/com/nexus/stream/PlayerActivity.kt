@@ -6,22 +6,25 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.webkit.CookieManager
-import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -38,21 +41,29 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import org.json.JSONArray
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
 
 class PlayerActivity : AppCompatActivity() {
     private lateinit var player: ExoPlayer
     private lateinit var playerView: PlayerView
     private lateinit var webView: WebView
-    private lateinit var overlay: TextView
+    private lateinit var statusBar: LinearLayout
+    private lateinit var statusText: TextView
+    private lateinit var showWebBtn: Button
 
     private val resolved = AtomicBoolean(false)
-    private val visitedUrls = mutableSetOf<String>()
-    private var depth = 0
+    private val ignoredUrls = Collections.synchronizedSet(mutableSetOf<String>())
+    private val inFlightChecks = Collections.synchronizedSet(mutableSetOf<String>())
+    private val visitedUrls = Collections.synchronizedSet(mutableSetOf<String>())
+    private val clickedButtons = Collections.synchronizedSet(mutableSetOf<String>())
+
     private var initialHeaders = HashMap<String, String>()
-    private var typeHint = ""
-    private var triedHlsRetry = false
-    private var currentUrl = ""
+    private var currentCandidateUrl: String = ""
+    private var currentPageUrl: String = ""
+    private var depth = 0
+    private var webViewVisible = true
+    private var isLiveAccepted = false
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(b: Bundle?) {
@@ -60,10 +71,9 @@ class PlayerActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val url = intent.getStringExtra("url") ?: run { finish(); return }
-        currentUrl = url
+        currentPageUrl = url
         val referer = intent.getStringExtra("referer")
         val rawHeaders = intent.getSerializableExtra("headers") as? Map<*, *>
-        typeHint = intent.getStringExtra("typeHint") ?: ""
 
         rawHeaders?.forEach { (k, v) ->
             if (k != null && v != null) initialHeaders[k.toString()] = v.toString()
@@ -87,22 +97,37 @@ class PlayerActivity : AppCompatActivity() {
         val root = FrameLayout(this)
 
         playerView = PlayerView(this)
+        playerView.visibility = View.VISIBLE
         root.addView(playerView, FrameLayout.LayoutParams(-1, -1))
 
         webView = WebView(this)
         setupWebView()
         root.addView(webView, FrameLayout.LayoutParams(-1, -1))
 
-        overlay = TextView(this).apply {
-            text = "লিংক রিজলভ হচ্ছে... অপেক্ষা করুন\n(স্ক্রিনে ট্যাপ করলে ওয়েবপেজ দেখা যাবে)"
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#CC000000"))
-            setPadding(32, 32, 32, 32)
-            setOnClickListener { visibility = View.GONE }
+        // Top status bar
+        statusBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#CC101010"))
+            setPadding(24, 16, 16, 16)
         }
-        root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        statusText = TextView(this).apply {
+            text = "লিংক খোঁজা হচ্ছে... পেজ লোড হচ্ছে"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setOnClickListener { toggleWebView() }
+        }
+        statusBar.addView(statusText, LinearLayout.LayoutParams(0, -2, 1f))
+
+        showWebBtn = Button(this).apply {
+            text = "ওয়েবপেজ"
+            textSize = 12f
+            setOnClickListener { toggleWebView() }
+        }
+        statusBar.addView(showWebBtn)
+        root.addView(statusBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
         setContentView(root)
 
@@ -110,50 +135,58 @@ class PlayerActivity : AppCompatActivity() {
             .setMediaSourceFactory(DefaultMediaSourceFactory(createDataSourceFactory(initialHeaders)))
             .build()
         playerView.player = player
+        player.volume = 0f
 
         player.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    val d = player.duration
+                    val live = try { player.isCurrentMediaItemLive } catch (_: Throwable) { false }
+                    val valid = live || d == C.TIME_UNSET || d > 4000L
+                    if (!valid) {
+                        rejectCurrentCandidate("১ সেকেন্ডের অ্যাড/প্রিভিউ বাদ দেওয়া হলো")
+                    } else {
+                        acceptPlayback()
+                    }
+                }
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 val codeName = error.errorCodeName
                 val cause = error.cause?.message ?: error.message
-                if (codeName == "ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED" && !triedHlsRetry) {
-                    triedHlsRetry = true
-                    Toast.makeText(this@PlayerActivity, "Retrying as HLS...", Toast.LENGTH_SHORT).show()
-                    playDirect(currentUrl, initialHeaders, "m3u8")
-                    return
-                }
-                Toast.makeText(
-                    this@PlayerActivity,
-                    "Play failed: $codeName - $cause",
-                    Toast.LENGTH_LONG
-                ).show()
+                rejectCurrentCandidate("Play failed: $codeName - $cause")
             }
         })
 
         visitedUrls.add(url)
         lifecycleScope.launch {
             val probed = withContext(Dispatchers.IO) {
-                probeAndResolve(url, initialHeaders, typeHint)
+                probeAndResolve(url, initialHeaders)
             }
 
-            if (probed.isMedia) {
-                onMediaResolved(probed.url, HashMap())
+            if (probed.valid) {
+                tryPlayCandidate(probed.finalUrl, HashMap(initialHeaders), probed.typeHint, "probe")
             } else {
-                val refererForNext = probed.url
+                val pageUrl = probed.finalUrl.ifBlank { url }
+                currentPageUrl = pageUrl
                 val nextHeaders = HashMap(initialHeaders)
-                nextHeaders["Referer"] = refererForNext
-                startWebViewResolver(probed.url, nextHeaders)
+                nextHeaders["Referer"] = pageUrl
+                startWebViewResolver(pageUrl, nextHeaders)
             }
         }
+    }
 
-        Handler(Looper.getMainLooper()).postDelayed({
-            if (!resolved.get()) {
-                Toast.makeText(
-                    this,
-                    "লিংক পাওয়া যাচ্ছে না। স্ক্রিনে ট্যাপ করে পেজটি দেখুন।",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        }, 45000L)
+    private fun toggleWebView() {
+        webViewVisible = !webViewVisible
+        webView.visibility = if (webViewVisible) View.VISIBLE else View.GONE
+        if (webViewVisible) webView.bringToFront()
+        statusBar.bringToFront()
+    }
+
+    private fun updateStatus(msg: String) {
+        runOnUiThread {
+            statusText.text = msg
+        }
     }
 
     private fun createDataSourceFactory(headers: Map<String, String>): DefaultHttpDataSource.Factory {
@@ -165,63 +198,193 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private data class ProbeResult(
-        val url: String,
+        val valid: Boolean,
+        val finalUrl: String,
         val typeHint: String,
-        val isMedia: Boolean
+        val reason: String
     )
 
-    private fun probeAndResolve(initialUrl: String, headers: Map<String, String>, hint: String): ProbeResult {
-        var url = initialUrl
-        var localHint = hint
-        val localHeaders = HashMap(headers)
-        if (!localHeaders.containsKey("Referer")) localHeaders["Referer"] = initialUrl
+    private fun getCookieFor(url: String): String? {
+        return try {
+            CookieManager.getInstance().getCookie(url)
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
-        for (hop in 0..4) {
-            try {
-                val reqBuilder = Request.Builder().url(url).header("Range", "bytes=0-4096")
-                localHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
-                App.httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                    val finalUrl = resp.request.url.toString()
-                    val contentType = (resp.header("Content-Type") ?: "").lowercase()
-                    val bytes = resp.body?.bytes() ?: ByteArray(0)
-                    val text = String(bytes, Charsets.UTF_8)
+    private fun buildHeadersWithCookie(url: String, base: Map<String, String>): Map<String, String> {
+        val h = HashMap(base)
+        val cookie = getCookieFor(url)
+        if (!cookie.isNullOrBlank() && !h.containsKey("Cookie")) {
+            h["Cookie"] = cookie
+        }
+        return h
+    }
 
-                    if (text.trimStart().startsWith("#EXTM3U") ||
-                        contentType.contains("mpegurl") ||
-                        finalUrl.lowercase().contains(".m3u8") ||
-                        contentType.contains("video/") ||
-                        contentType.contains("octet-stream") ||
-                        contentType.contains("matroska")
-                    ) {
-                        val detected = if (text.trimStart().startsWith("#EXTM3U") || contentType.contains("mpegurl") || finalUrl.lowercase().contains(".m3u8")) "m3u8" else "video"
-                        return ProbeResult(finalUrl, detected, true)
-                    }
+    private fun validateCandidate(url: String, baseHeaders: Map<String, String>): ProbeResult {
+        if (ignoredUrls.contains(url)) {
+            return ProbeResult(false, url, "", "ignored")
+        }
+        if (isAdLikeUrl(url)) {
+            ignoredUrls.add(url)
+            return ProbeResult(false, url, "", "ad-like url")
+        }
 
-                    if (text.contains("<MPD", true) || contentType.contains("dash+xml")) {
-                        return ProbeResult(finalUrl, "dash", true)
-                    }
+        val h = HashMap(buildHeadersWithCookie(url, baseHeaders))
+        if (!h.containsKey("Referer")) {
+            h["Referer"] = currentPageUrl.ifBlank { url }
+        }
+        if (!h.containsKey("User-Agent")) {
+            h["User-Agent"] = initialHeaders["User-Agent"] ?: ""
+        }
 
-                    if (text.contains("<html", true) || text.contains("<!doctype", true) || text.contains("<script", true)) {
-                        val allUrls = extractUrlsFromHtml(text, finalUrl)
-                        val media = allUrls.firstOrNull { isMediaUrl(it) }
-                        if (media != null) {
-                            val h = if (media.lowercase().contains(".m3u8")) "m3u8" else "video"
-                            return ProbeResult(media, h, true)
-                        }
-                        val nextPage = allUrls.firstOrNull { isNextPageUrl(it) && it != url && !visitedUrls.contains(it) }
-                        if (nextPage != null && hop < 3) {
-                            visitedUrls.add(nextPage)
-                            url = nextPage
-                            localHeaders["Referer"] = finalUrl
-                            continue
-                        }
-                        return ProbeResult(finalUrl, "html", false)
+        return try {
+            val req = Request.Builder()
+                .url(url)
+                .header("Range", "bytes=0-8191")
+                .apply { h.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) } }
+                .build()
+
+            App.httpClient.newCall(req).execute().use { resp ->
+                val code = resp.code
+                if (code != 200 && code != 206) {
+                    return ProbeResult(false, url, "", "HTTP $code")
+                }
+
+                val finalUrl = resp.request.url.toString()
+                val ct = (resp.header("Content-Type") ?: "").lowercase()
+                val contentRange = resp.header("Content-Range")
+                val contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+
+                var totalSize = contentLength
+                if (!contentRange.isNullOrBlank()) {
+                    val slash = contentRange.lastIndexOf('/')
+                    if (slash >= 0) {
+                        totalSize = contentRange.substring(slash + 1).trim().toLongOrNull() ?: totalSize
                     }
                 }
-            } catch (_: Throwable) {}
+
+                val bytes = resp.body?.bytes() ?: ByteArray(0)
+                val text = String(bytes, Charsets.UTF_8)
+                val trimmed = text.trimStart()
+
+                // HTML / Cloudflare / error page
+                if (trimmed.startsWith("<") || ct.contains("text/html")) {
+                    val pageLinks = extractUrlsFromHtml(text, finalUrl)
+                    val mediaLink = pageLinks.firstOrNull { isCandidateMediaUrl(it) }
+                    if (mediaLink != null && mediaLink != url) {
+                        return validateCandidate(mediaLink, h)
+                    }
+                    return ProbeResult(false, finalUrl, "html", "HTML page")
+                }
+
+                // HLS m3u8
+                if (trimmed.startsWith("#EXTM3U") || ct.contains("mpegurl") || finalUrl.lowercase().contains(".m3u8")) {
+                    if (!trimmed.startsWith("#EXTM3U") && !ct.contains("mpegurl")) {
+                        // url looks m3u8 but response not playlist
+                        return ProbeResult(false, finalUrl, "m3u8", "not playlist")
+                    }
+                    if (!isPlaylistUsable(text)) {
+                        return ProbeResult(false, finalUrl, "m3u8", "short/1-segment playlist")
+                    }
+                    return ProbeResult(true, finalUrl, "m3u8", "HLS ok")
+                }
+
+                // DASH
+                if (text.contains("<MPD", true) || ct.contains("dash+xml")) {
+                    return ProbeResult(true, finalUrl, "dash", "DASH ok")
+                }
+
+                // Direct video file
+                val looksVideo = ct.contains("video/") || ct.contains("matroska") ||
+                    ct.contains("octet-stream") || isVideoExt(finalUrl) || isVideoExt(url)
+
+                if (looksVideo) {
+                    if (totalSize in 1..1_000_000L) {
+                        ignoredUrls.add(url)
+                        return ProbeResult(false, finalUrl, "video", "small file (${totalSize}B)")
+                    }
+                    return ProbeResult(true, finalUrl, "video", "video ok size=$totalSize")
+                }
+
+                ProbeResult(false, finalUrl, "", "not media (ct=$ct)")
+            }
+        } catch (t: Throwable) {
+            ProbeResult(false, url, "", "probe err: ${t.message}")
+        }
+    }
+
+    private fun isPlaylistUsable(m3u8: String): Boolean {
+        if (m3u8.contains("#EXT-X-STREAM-INF", true)) return true
+        var segCount = 0
+        var total = 0.0
+        val re = Regex("#EXTINF:\\s*([0-9.]+)")
+        re.findAll(m3u8).forEach {
+            segCount++
+            total += it.groupValues[1].toDoubleOrNull() ?: 0.0
+        }
+        if (segCount == 0) return false
+        if (segCount <= 1 && total <= 5.0) return false
+        if (total > 0 && total <= 5.0) return false
+        return true
+    }
+
+    private fun probeAndResolve(initialUrl: String, baseHeaders: Map<String, String>): ProbeResult {
+        var url = initialUrl
+        var headers = HashMap(baseHeaders)
+        for (hop in 0..4) {
+            val res = validateCandidate(url, headers)
+            if (res.valid) return res
+            if (res.typeHint == "html" && hop < 3) {
+                // Try next page link if found (already handled in validate; here maybe follow if finalUrl differs)
+                if (res.finalUrl != url && !visitedUrls.contains(res.finalUrl)) {
+                    visitedUrls.add(res.finalUrl)
+                    headers["Referer"] = url
+                    url = res.finalUrl
+                    continue
+                }
+            }
+            if (res.finalUrl != url && !visitedUrls.contains(res.finalUrl) && hop < 2) {
+                visitedUrls.add(res.finalUrl)
+                headers["Referer"] = url
+                url = res.finalUrl
+                continue
+            }
             break
         }
-        return ProbeResult(url, "html", false)
+        return ProbeResult(false, url, "html", "needs WebView")
+    }
+
+    private fun isAdLikeUrl(u: String): Boolean {
+        val l = u.lowercase()
+        val bad = listOf(
+            "/preview", "/sample", "/teaser", "/trailer", "/promo", "/banner",
+            "ad.mp4", "ads.mp4", "/ad/", "doubleclick", "googlesyndication",
+            "google-analytics", "googletagmanager", "/pixel", "1s.mp4", "intro.mp4"
+        )
+        return bad.any { l.contains(it) }
+    }
+
+    private fun isVideoExt(u: String): Boolean {
+        val l = u.lowercase().substringBefore('?')
+        return l.endsWith(".mp4") || l.endsWith(".mkv") || l.endsWith(".webm") ||
+            l.endsWith(".mov") || l.endsWith(".avi") || l.endsWith(".m4v")
+    }
+
+    private fun isCandidateMediaUrl(u: String): Boolean {
+        val l = u.lowercase()
+        if (l.startsWith("blob:") || l.startsWith("data:")) return false
+        if (l.endsWith(".js") || l.endsWith(".css") || l.endsWith(".png") ||
+            l.endsWith(".jpg") || l.endsWith(".jpeg") || l.endsWith(".gif") ||
+            l.endsWith(".svg") || l.endsWith(".ico") || l.endsWith(".woff") ||
+            l.endsWith(".woff2") || l.endsWith(".ttf")
+        ) return false
+        if (isAdLikeUrl(u)) return false
+        return l.contains(".m3u8") || l.contains(".mpd") || isVideoExt(l) ||
+            l.contains("mime=video") || l.contains("type=video") ||
+            l.contains("format=m3u8") || l.contains("/hls/") ||
+            l.contains("cloudflarestorage") || l.contains(".r2.dev") ||
+            l.contains(".workers.dev") && (l.contains("video") || l.contains(".mp4") || l.contains(".m3u8"))
     }
 
     private fun extractUrlsFromHtml(html: String, baseUrl: String): List<String> {
@@ -231,7 +394,6 @@ class PlayerActivity : AppCompatActivity() {
             var u = m.value.trim().trimEnd(',', ';', ')', ']', '}')
             if (u.startsWith("http")) out.add(u)
         }
-        // relative urls from href/src
         val attrRegex = Regex("""(?:href|src|data-src|file)\s*[:=]\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
         attrRegex.findAll(html).forEach { m ->
             var u = m.groupValues[1].trim()
@@ -245,32 +407,6 @@ class PlayerActivity : AppCompatActivity() {
             if (u.startsWith("http")) out.add(u)
         }
         return out.toList()
-    }
-
-    private fun isMediaUrl(u: String): Boolean {
-        val l = u.lowercase()
-        if (l.endsWith(".js") || l.endsWith(".css") || l.endsWith(".png") || l.endsWith(".jpg") ||
-            l.endsWith(".jpeg") || l.endsWith(".gif") || l.endsWith(".svg") || l.endsWith(".ico") ||
-            l.endsWith(".woff") || l.endsWith(".woff2") || l.endsWith(".ttf") ||
-            l.contains("google-analytics") || l.contains("googletagmanager") || l.contains("doubleclick")
-        ) return false
-        return l.contains(".m3u8") || l.contains(".mp4") || l.contains(".mkv") || l.contains(".webm") ||
-            l.contains(".mov") || l.contains(".mpd") || l.contains("mime=video") ||
-            l.contains("type=video") || l.contains("format=m3u8") || l.contains("/hls/")
-    }
-
-    private fun isNextPageUrl(u: String): Boolean {
-        val l = u.lowercase()
-        if (isMediaUrl(u)) return false
-        if (l.endsWith(".js") || l.endsWith(".css") || l.endsWith(".png") || l.endsWith(".jpg") ||
-            l.endsWith(".svg") || l.endsWith(".ico") || l.endsWith(".woff2")
-        ) return false
-        val keywords = listOf(
-            "hubcloud", "gamerxyt", "hubcdn", "gdf", "gdflix", "filemoon", "stream",
-            "drive", "/video/", "/file/", "/watch/", "/embed/", "/download/", "/d/",
-            "mdisk", "streamtape", "dood", "voe", "pixeldrain", "workers.dev", "r2.dev"
-        )
-        return keywords.any { l.contains(it) }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -289,16 +425,45 @@ class PlayerActivity : AppCompatActivity() {
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
         webView.webChromeClient = WebChromeClient()
+
+        webView.setDownloadListener { url, userAgent, _, mimetype, _ ->
+            if (url == null) return@setDownloadListener
+            if (isCandidateMediaUrl(url) || (mimetype ?: "").contains("video", true)) {
+                val hdrs = HashMap(initialHeaders)
+                if (!userAgent.isNullOrBlank()) hdrs["User-Agent"] = userAgent
+                lifecycleScope.launch {
+                    val check = withContext(Dispatchers.IO) { validateCandidate(url, hdrs) }
+                    if (check.valid) {
+                        tryPlayCandidate(check.finalUrl, hdrs, check.typeHint, "download-listener")
+                    }
+                }
+            }
+        }
+
         webView.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                 val u = request?.url?.toString()
-                if (!u.isNullOrBlank() && isMediaUrl(u)) {
+                if (!u.isNullOrBlank() && isCandidateMediaUrl(u)) {
                     val hdrs = HashMap<String, String>()
                     try {
                         request.requestHeaders?.forEach { (k, v) -> hdrs[k] = v }
                     } catch (_: Throwable) {}
-                    runOnUiThread {
-                        onMediaResolved(u, hdrs)
+
+                    if (inFlightChecks.add(u) && !resolved.get()) {
+                        lifecycleScope.launch {
+                            try {
+                                val check = withContext(Dispatchers.IO) {
+                                    validateCandidate(u, mergeHeaders(hdrs))
+                                }
+                                if (check.valid) {
+                                    tryPlayCandidate(check.finalUrl, mergeHeaders(hdrs), check.typeHint, "intercept")
+                                } else {
+                                    updateStatus("লিংক বাতিল: ${check.reason}")
+                                }
+                            } finally {
+                                inFlightChecks.remove(u)
+                            }
+                        }
                     }
                 }
                 return null
@@ -306,12 +471,17 @@ class PlayerActivity : AppCompatActivity() {
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val u = request?.url?.toString() ?: return false
-                if (isMediaUrl(u)) {
+                if (isCandidateMediaUrl(u)) {
                     val hdrs = HashMap<String, String>()
                     try {
                         request.requestHeaders?.forEach { (k, v) -> hdrs[k] = v }
                     } catch (_: Throwable) {}
-                    onMediaResolved(u, hdrs)
+                    lifecycleScope.launch {
+                        val check = withContext(Dispatchers.IO) { validateCandidate(u, mergeHeaders(hdrs)) }
+                        if (check.valid) {
+                            tryPlayCandidate(check.finalUrl, mergeHeaders(hdrs), check.typeHint, "override")
+                        }
+                    }
                     return true
                 }
                 return false
@@ -319,12 +489,37 @@ class PlayerActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                val current = url ?: return
-                visitedUrls.add(current)
-                view?.postDelayed({ extractFromWebView(current) }, 1200)
-                view?.postDelayed({ extractFromWebView(current) }, 3500)
-                view?.postDelayed({ autoClickPlayButton(current) }, 2200)
+                val page = url ?: return
+                currentPageUrl = page
+                visitedUrls.add(page)
+                clickedButtons.clear()
+                updateStatus("পেজ লোড হয়েছে: ${hostOf(page)} — লিংক/বাটন খোঁজা হচ্ছে...")
+
+                view?.postDelayed({ autoClickNextButton(page, 0) }, 1800)
+                view?.postDelayed({ extractFromWebView(page) }, 2500)
+                view?.postDelayed({ autoClickNextButton(page, 1) }, 4200)
+                view?.postDelayed({ extractFromWebView(page) }, 5500)
+                view?.postDelayed({ autoClickNextButton(page, 2) }, 8000)
+                view?.postDelayed({ extractFromWebView(page) }, 10500)
             }
+        }
+    }
+
+    private fun mergeHeaders(extra: Map<String, String>): Map<String, String> {
+        val merged = HashMap(initialHeaders)
+        merged.putAll(extra)
+        return merged
+    }
+
+    private fun hostOf(url: String): String {
+        return try {
+            val u = Uri.parse(url)
+            val host = u.host ?: return url.take(40)
+            val path = u.path ?: ""
+            val p = if (path.length > 25) path.substring(0, 25) + "..." else path
+            "$host$p"
+        } catch (_: Throwable) {
+            url.take(40)
         }
     }
 
@@ -336,10 +531,14 @@ class PlayerActivity : AppCompatActivity() {
                 loadHeaders[k] = v
             }
         }
+        updateStatus("ওয়েবপেজ লোড হচ্ছে: ${hostOf(url)}")
+        webView.visibility = View.VISIBLE
+        webView.bringToFront()
+        statusBar.bringToFront()
         webView.loadUrl(url, loadHeaders)
     }
 
-    private fun extractFromWebView(currentUrl: String) {
+    private fun extractFromWebView(pageUrl: String) {
         if (resolved.get()) return
         val js = """
             (function() {
@@ -363,16 +562,22 @@ class PlayerActivity : AppCompatActivity() {
                 var m;
                 while ((m = re.exec(html)) !== null) { add(m[0]); }
               } catch(e) {}
-              return out.slice(0, 800);
+              return out.slice(0, 1000);
             })();
         """.trimIndent()
 
-        webView.evaluateJavascript(js, ValueCallback { value ->
-            if (resolved.get() || value.isNullOrBlank() || value == "null") return@ValueCallback
+        webView.evaluateJavascript(js) { value ->
+            if (resolved.get() || value.isNullOrBlank() || value == "null") return@evaluateJavascript
             try {
                 val raw = if (value.startsWith("\"") && value.endsWith("\"")) {
-                    value.substring(1, value.length - 1).replace("\\\"", "\"").replace("\\\\", "\\")
+                    value.substring(1, value.length - 1)
+                        .replace("\\\"", "\"")
+                        .replace("\\\\", "\\")
+                        .replace("\\u003c", "<")
+                        .replace("\\u003e", ">")
+                        .replace("\\u0026", "&")
                 } else value
+
                 val arr = JSONArray(raw)
                 val urls = mutableListOf<String>()
                 for (i in 0 until arr.length()) {
@@ -380,116 +585,187 @@ class PlayerActivity : AppCompatActivity() {
                     if (u.isNotBlank()) urls.add(u)
                 }
 
-                val media = urls.firstOrNull { isMediaUrl(it) }
-                if (media != null) {
-                    onMediaResolved(media, HashMap())
-                    return@ValueCallback
-                }
-
-                if (depth < 5) {
-                    val next = urls.firstOrNull {
-                        isNextPageUrl(it) && !visitedUrls.contains(it) && it != currentUrl
+                val candidates = urls.filter { isCandidateMediaUrl(it) && !ignoredUrls.contains(it) }
+                lifecycleScope.launch {
+                    for (cand in candidates) {
+                        if (resolved.get()) break
+                        val check = withContext(Dispatchers.IO) { validateCandidate(cand, initialHeaders) }
+                        if (check.valid) {
+                            tryPlayCandidate(check.finalUrl, HashMap(initialHeaders), check.typeHint, "dom-extract")
+                            return@launch
+                        }
                     }
-                    if (next != null) {
-                        visitedUrls.add(next)
-                        depth++
-                        val nextHeaders = HashMap(initialHeaders)
-                        nextHeaders["Referer"] = currentUrl
-                        startWebViewResolver(next, nextHeaders)
+
+                    if (depth < 5 && !resolved.get()) {
+                        val next = urls.firstOrNull {
+                            isNextPageUrl(it) && !visitedUrls.contains(it) && it != pageUrl
+                        }
+                        if (next != null) {
+                            visitedUrls.add(next)
+                            depth++
+                            val nextHeaders = HashMap(initialHeaders)
+                            nextHeaders["Referer"] = pageUrl
+                            startWebViewResolver(next, nextHeaders)
+                        }
                     }
                 }
             } catch (_: Throwable) {}
-        })
+        }
     }
 
-    private fun autoClickPlayButton(currentUrl: String) {
+    private fun isNextPageUrl(u: String): Boolean {
+        val l = u.lowercase()
+        if (isCandidateMediaUrl(u)) return false
+        if (l.endsWith(".js") || l.endsWith(".css") || l.endsWith(".png") ||
+            l.endsWith(".jpg") || l.endsWith(".svg") || l.endsWith(".ico") ||
+            l.endsWith(".woff2")
+        ) return false
+        val keywords = listOf(
+            "hubcloud", "gamerxyt", "hubcdn", "gdf", "gdflix", "filemoon", "stream",
+            "drive", "/video/", "/file/", "/watch/", "/embed/", "/download/", "/d/",
+            "mdisk", "streamtape", "dood", "voe", "pixeldrain", "workers.dev", "r2.dev",
+            "cloudflarestorage", "instant", "dl."
+        )
+        return keywords.any { l.contains(it) }
+    }
+
+    private fun autoClickNextButton(pageUrl: String, step: Int) {
         if (resolved.get()) return
         val js = """
             (function() {
-              try {
-                var els = document.querySelectorAll('a, button, input[type=button]');
-                for (var i = 0; i < els.length; i++) {
-                  var el = els[i];
-                  var t = ((el.innerText || el.value || '') + ' ' + (el.id || '') + ' ' + (el.className || '')).toLowerCase();
-                  if (t.indexOf('download') >= 0 || t.indexOf('watch') >= 0 || t.indexOf('play') >= 0 || t.indexOf('server') >= 0 || t.indexOf('hubcloud') >= 0) {
-                    var href = el.href || '';
-                    if (!href || href.indexOf('javascript:') === 0 || href === '#' || t.indexOf('download') >= 0) {
-                      el.click();
-                      return 'clicked';
-                    }
+              var keywords = ['fsl server', '10gbps', '10 gbps', 'direct download', 'download', 'generate', 'watch', 'play', 'stream', 'server'];
+              var els = document.querySelectorAll('a, button, input[type=button], input[type=submit]');
+              for (var i = 0; i < els.length; i++) {
+                var el = els[i];
+                var rect = el.getBoundingClientRect();
+                if (rect.width === 0 && rect.height === 0) continue;
+                var t = ((el.innerText || el.value || '') + ' ' + (el.id || '') + ' ' + (el.className || '')).toLowerCase();
+                if (t.indexOf('google') >= 0 || t.indexOf('facebook') >= 0 || t.indexOf('telegram') >= 0) continue;
+                for (var k = 0; k < keywords.length; k++) {
+                  if (t.indexOf(keywords[k]) >= 0) {
+                    var key = keywords[k] + '|' + (el.href || el.innerText || el.value || i);
+                    try {
+                      if (el.dataset && el.dataset.nxClicked === '1') continue;
+                      el.dataset.nxClicked = '1';
+                    } catch(e) {}
+                    try { el.scrollIntoView({block:'center'}); } catch(e) {}
+                    el.click();
+                    return 'clicked:' + keywords[k] + '|' + key;
                   }
                 }
-              } catch(e) {}
+              }
               return 'none';
             })();
         """.trimIndent()
 
-        webView.evaluateJavascript(js) { _ ->
+        webView.evaluateJavascript(js) { res ->
             if (!resolved.get()) {
-                webView.postDelayed({ extractFromWebView(currentUrl) }, 2500)
+                val r = res?.replace("\"", "") ?: ""
+                if (r.startsWith("clicked:")) {
+                    updateStatus("বাটন ক্লিক: ${r.take(40)} — অপেক্ষা...")
+                    webView.postDelayed({ extractFromWebView(pageUrl) }, 2200)
+                    webView.postDelayed({ autoClickNextButton(pageUrl, step + 1) }, 4500)
+                } else {
+                    extractFromWebView(pageUrl)
+                }
             }
         }
     }
 
-    private fun onMediaResolved(url: String, capturedHeaders: Map<String, String>) {
+    private fun tryPlayCandidate(url: String, headers: Map<String, String>, typeHint: String, source: String) {
+        if (ignoredUrls.contains(url)) return
         if (!resolved.compareAndSet(false, true)) return
 
-        val merged = HashMap(initialHeaders)
-        merged.putAll(capturedHeaders)
+        currentCandidateUrl = url
+        updateStatus("ভিডিও যাচাই হচ্ছে ($source): ${hostOf(url)}")
 
-        val cookie = try { CookieManager.getInstance().getCookie(url) } catch (_: Throwable) { null }
-        if (!cookie.isNullOrBlank() && !merged.containsKey("Cookie")) {
-            merged["Cookie"] = cookie
+        val merged = HashMap(buildHeadersWithCookie(url, mergeHeaders(headers)))
+        if (!merged.containsKey("Referer")) {
+            merged["Referer"] = currentPageUrl.ifBlank { url }
         }
-
-        val currentPage = try { webView.url } catch (_: Throwable) { null }
-        if (!currentPage.isNullOrBlank() && !merged.containsKey("Referer")) {
-            merged["Referer"] = currentPage
-        }
-
-        if (!merged.containsKey("User-Agent")) {
-            merged["User-Agent"] =
-                "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
-        }
-
-        val hint = when {
-            url.lowercase().contains(".m3u8") -> "m3u8"
-            url.lowercase().contains(".mpd") -> "dash"
-            else -> "video"
+        val pageCookie = getCookieFor(currentPageUrl)
+        if (!pageCookie.isNullOrBlank()) {
+            val existing = merged["Cookie"]
+            merged["Cookie"] = if (existing.isNullOrBlank()) pageCookie else "$existing; $pageCookie"
         }
 
         runOnUiThread {
-            try { webView.stopLoading() } catch (_: Throwable) {}
-            webView.visibility = View.GONE
-            overlay.visibility = View.GONE
-            currentUrl = url
-            playDirect(url, merged, hint)
+            try {
+                player.stop()
+                player.clearMediaItems()
+            } catch (_: Throwable) {}
+
+            player.volume = 0f
+            isLiveAccepted = false
+
+            val dataSourceFactory = createDataSourceFactory(merged)
+            val itemBuilder = MediaItem.Builder().setUri(url)
+            val lower = url.lowercase()
+            val isHls = typeHint == "m3u8" || lower.contains(".m3u8")
+            val isDash = typeHint == "dash" || lower.contains(".mpd")
+
+            val mediaSource = when {
+                isHls -> {
+                    itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                    HlsMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
+                }
+                isDash -> {
+                    itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
+                    DashMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
+                }
+                else -> {
+                    ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
+                }
+            }
+
+            player.setMediaSource(mediaSource)
+            player.prepare()
+            player.playWhenReady = true
         }
     }
 
-    private fun playDirect(url: String, headers: Map<String, String>, hint: String) {
-        val dataSourceFactory = createDataSourceFactory(headers)
-        val itemBuilder = MediaItem.Builder().setUri(url)
-        val lowerUrl = url.lowercase()
-        val isHls = hint == "m3u8" || lowerUrl.contains(".m3u8")
-        val isDash = hint == "dash" || lowerUrl.contains(".mpd")
-
-        val mediaSource = when {
-            isHls -> {
-                itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-                HlsMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
-            }
-            isDash -> {
-                itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
-                DashMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
-            }
-            else -> {
-                ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
-            }
+    private fun acceptPlayback() {
+        isLiveAccepted = true
+        runOnUiThread {
+            player.volume = 1f
+            playerView.bringToFront()
+            webView.visibility = View.GONE
+            webViewVisible = false
+            statusText.text = "চলছে: ${hostOf(currentCandidateUrl)}"
+            statusBar.postDelayed({
+                if (player.isPlaying) statusBar.visibility = View.GONE
+            }, 3000)
         }
-        player.setMediaSource(mediaSource)
-        player.prepare()
-        player.playWhenReady = true
+    }
+
+    private fun rejectCurrentCandidate(reason: String) {
+        val badUrl = currentCandidateUrl
+        if (badUrl.isNotBlank()) ignoredUrls.add(badUrl)
+
+        runOnUiThread {
+            try {
+                player.stop()
+                player.clearMediaItems()
+            } catch (_: Throwable) {}
+            player.volume = 0f
+        }
+
+        resolved.set(false)
+        updateStatus("লিংক বাতিল ($reason)। পরের লিংক খোঁজা হচ্ছে...")
+
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (resolved.get()) return@postDelayed
+            webView.visibility = View.VISIBLE
+            webView.bringToFront()
+            statusBar.visibility = View.VISIBLE
+            statusBar.bringToFront()
+            webViewVisible = true
+            val page = currentPageUrl
+            if (page.isNotBlank()) {
+                autoClickNextButton(page, 3)
+                extractFromWebView(page)
+            }
+        }, 700L)
     }
 
     override fun onPause() {
