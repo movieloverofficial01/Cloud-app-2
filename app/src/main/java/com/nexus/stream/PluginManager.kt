@@ -102,7 +102,9 @@ class PluginManager(private val ctx: Context) {
                     totalPlugins = o.optInt("totalPlugins", 0)
                 )
                 val pl = o.optJSONArray("pluginLists")
-                if (pl != null) for (j in 0 until pl.length()) r.pluginLists.add(pl.getString(j))
+                if (pl != null) {
+                    for (j in 0 until pl.length()) r.pluginLists.add(pl.getString(j))
+                }
                 repos.add(r)
             }
         } catch (_: Throwable) {}
@@ -149,7 +151,9 @@ class PluginManager(private val ctx: Context) {
             val pluginListsArr = obj.optJSONArray("pluginLists")
             val plList = mutableListOf<String>()
             if (pluginListsArr != null) {
-                for (i in 0 until pluginListsArr.length()) plList.add(pluginListsArr.getString(i))
+                for (i in 0 until pluginListsArr.length()) {
+                    plList.add(pluginListsArr.getString(i))
+                }
             }
             val repo = RepoInfo(
                 url = norm,
@@ -178,7 +182,9 @@ class PluginManager(private val ctx: Context) {
 
     suspend fun refreshAllRepos() = withContext(Dispatchers.IO) {
         initCloudstreamContext()
-        for (r in repos.toList()) refreshRepo(r)
+        for (r in repos.toList()) {
+            refreshRepo(r)
+        }
         onUpdate?.invoke()
     }
 
@@ -201,7 +207,9 @@ class PluginManager(private val ctx: Context) {
                     val p = arr.getJSONObject(i)
                     val tvTypes = mutableListOf<String>()
                     val tvArr = p.optJSONArray("tvTypes")
-                    if (tvArr != null) for (k in 0 until tvArr.length()) tvTypes.add(tvArr.getString(k))
+                    if (tvArr != null) {
+                        for (k in 0 until tvArr.length()) tvTypes.add(tvArr.getString(k))
+                    }
                     list.add(
                         PluginInfo(
                             repoUrl = repo.url,
@@ -276,11 +284,10 @@ class PluginManager(private val ctx: Context) {
 
             var loadedAny = false
 
-            // 1) BasePlugin লোড চেষ্টা
             for (className in candidates) {
                 try {
                     val clazz = loader.loadClass(className)
-                    if (BasePlugin::class.java.isAssignableFrom(clazz)) {
+                    if (BasePlugin::class.java.isAssignableFrom(clazz) && !clazz.isInterface) {
                         val plugin = clazz.getDeclaredConstructor().newInstance() as BasePlugin
                         setPluginContext(plugin, ctx)
                         plugin.load()
@@ -293,11 +300,13 @@ class PluginManager(private val ctx: Context) {
                 } catch (_: Throwable) {}
             }
 
-            // 2) সরাসরি MainAPI সাবক্লাস ইনস্ট্যান্টিয়েট (fallback)
             for (className in scanned) {
                 try {
                     val clazz = loader.loadClass(className)
-                    if (MainAPI::class.java.isAssignableFrom(clazz) && !clazz.isInterface) {
+                    if (MainAPI::class.java.isAssignableFrom(clazz) &&
+                        !clazz.isInterface &&
+                        !Modifier.isAbstract(clazz.modifiers)
+                    ) {
                         val api = clazz.getDeclaredConstructor().newInstance() as MainAPI
                         addApi(api)
                         loadedAny = true
@@ -365,7 +374,10 @@ class PluginManager(private val ctx: Context) {
             if (strOff <= 0 || strOff >= dex.size) continue
             var pos = strOff
             var b = dex[pos].toInt() and 0xFF
-            while ((b and 0x80) != 0 && pos + 1 < dex.size) { pos++; b = dex[pos].toInt() and 0xFF }
+            while ((b and 0x80) != 0 && pos + 1 < dex.size) {
+                pos++
+                b = dex[pos].toInt() and 0xFF
+            }
             pos++
             if (pos >= dex.size || (dex[pos].toInt() and 0xFF) != 'L'.code) continue
             val sb = StringBuilder()
@@ -373,7 +385,8 @@ class PluginManager(private val ctx: Context) {
             while (j < dex.size) {
                 val c = dex[j].toInt() and 0xFF
                 if (c == 0) break
-                sb.append(c.toChar()); j++
+                sb.append(c.toChar())
+                j++
             }
             val raw = sb.toString()
             if (raw.length > 2 && raw.endsWith(";")) {
@@ -389,39 +402,66 @@ class PluginManager(private val ctx: Context) {
             ((b[off + 3].toInt() and 0xFF) shl 24)
 
     private fun initCloudstreamContext() {
-        // CommonActivity.context
-        try {
-            val common = Class.forName("com.lagradost.cloudstream3.CommonActivity")
-            val inst = try { common.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null) } catch (_: Throwable) { null }
-            for (f in common.declaredFields) {
-                if (Context::class.java.isAssignableFrom(f.type)) {
-                    try {
-                        f.isAccessible = true
-                        val target = if (Modifier.isStatic(f.modifiers)) null else inst
-                        f.set(target, ctx)
-                    } catch (_: Throwable) {}
+        val contextClassNames = listOf(
+            "com.lagradost.cloudstream3.CommonActivity",
+            "com.lagradost.cloudstream3.CommonActivity\$Companion",
+            "com.lagradost.cloudstream3.CloudstreamApp"
+        )
+        for (name in contextClassNames) {
+            try {
+                val cls = Class.forName(name)
+                val inst = try {
+                    cls.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+                } catch (_: Throwable) {
+                    null
                 }
-            }
-        } catch (_: Throwable) {}
+                for (f in cls.declaredFields) {
+                    if (Context::class.java.isAssignableFrom(f.type)) {
+                        try {
+                            f.isAccessible = true
+                            val target = if (Modifier.isStatic(f.modifiers)) null else inst
+                            f.set(target, ctx)
+                        } catch (_: Throwable) {}
+                    }
+                }
+                for (m in cls.declaredMethods) {
+                    if ((m.name == "setContext" || m.name == "init") && m.parameterCount == 1) {
+                        try {
+                            m.isAccessible = true
+                            if (m.parameterTypes[0].isAssignableFrom(Context::class.java)) {
+                                m.invoke(inst, ctx)
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
 
-        // APIHolder init
         try {
             val holder = Class.forName("com.lagradost.cloudstream3.APIHolder")
-            val inst = try { holder.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null) } catch (_: Throwable) { null }
+            val inst = try {
+                holder.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+            } catch (_: Throwable) {
+                null
+            }
             for (m in holder.declaredMethods) {
                 if (m.name.equals("init", true)) {
                     try {
                         m.isAccessible = true
-                        if (m.parameterCount == 0) m.invoke(inst) else if (m.parameterCount == 1) m.invoke(inst, ctx)
+                        if (m.parameterCount == 0) m.invoke(inst)
+                        else if (m.parameterCount == 1) m.invoke(inst, ctx)
                     } catch (_: Throwable) {}
                 }
             }
         } catch (_: Throwable) {}
 
-        // app init (NiceHttp)
         try {
             val appCls = Class.forName("com.lagradost.cloudstream3.app")
-            val inst = try { appCls.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null) } catch (_: Throwable) { null }
+            val inst = try {
+                appCls.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+            } catch (_: Throwable) {
+                null
+            }
             for (m in appCls.declaredMethods) {
                 if (m.name.equals("init", true)) {
                     try {
@@ -441,7 +481,10 @@ class PluginManager(private val ctx: Context) {
         while (c != null && c != Any::class.java) {
             for (f in c.declaredFields) {
                 if (f.name.contains("context", true)) {
-                    try { f.isAccessible = true; f.set(plugin, context) } catch (_: Throwable) {}
+                    try {
+                        f.isAccessible = true
+                        f.set(plugin, context)
+                    } catch (_: Throwable) {}
                 }
             }
             c = c.superclass
@@ -452,7 +495,10 @@ class PluginManager(private val ctx: Context) {
         var c: Class<*>? = plugin.javaClass
         while (c != null && c != Any::class.java) {
             for (f in c.declaredFields) {
-                try { f.isAccessible = true; addApiValues(f.get(plugin)) } catch (_: Throwable) {}
+                try {
+                    f.isAccessible = true
+                    addApiValues(f.get(plugin))
+                } catch (_: Throwable) {}
             }
             c = c.superclass
         }
@@ -461,7 +507,11 @@ class PluginManager(private val ctx: Context) {
     private fun collectApisFromHolder() {
         try {
             val holder = Class.forName("com.lagradost.cloudstream3.APIHolder")
-            val inst = try { holder.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null) } catch (_: Throwable) { null }
+            val inst = try {
+                holder.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+            } catch (_: Throwable) {
+                null
+            }
             for (f in holder.declaredFields) {
                 if (f.name == "INSTANCE") continue
                 try {
@@ -500,16 +550,9 @@ class PluginManager(private val ctx: Context) {
         apis.map { api ->
             async(Dispatchers.IO) {
                 try {
-                    val res = withTimeoutOrNull(15000L) { api.search(query) ?: emptyList() } ?: emptyList()
-                    if (res.isNotEmpty()) {
-                        // apiName ফিল্ড খালি থাকলে বসিয়ে দিই
-                        res.forEach { item ->
-                            try {
-                                if (item.apiName.isNullOrBlank()) item.apiName = api.name
-                            } catch (_: Throwable) {}
-                        }
-                    }
-                    res
+                    withTimeoutOrNull(15000L) {
+                        api.search(query) ?: emptyList()
+                    } ?: emptyList()
                 } catch (t: Throwable) {
                     logErr("${api.name}: ${t.javaClass.simpleName}: ${t.message}")
                     emptyList()
@@ -519,12 +562,26 @@ class PluginManager(private val ctx: Context) {
     }
 
     private fun httpGet(url: String): String? = try {
-        val resp = http.newCall(Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()).execute()
+        val resp = http.newCall(
+            Request.Builder()
+                .url(url)
+                .header("User-Agent", "Mozilla/5.0")
+                .build()
+        ).execute()
         resp.use { if (!it.isSuccessful) null else it.body?.string() }
-    } catch (_: Throwable) { null }
+    } catch (_: Throwable) {
+        null
+    }
 
     private fun httpGetBytes(url: String): ByteArray? = try {
-        val resp = http.newCall(Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()).execute()
+        val resp = http.newCall(
+            Request.Builder()
+                .url(url)
+                .header("User-Agent", "Mozilla/5.0")
+                .build()
+        ).execute()
         resp.use { if (!it.isSuccessful) null else it.body?.bytes() }
-    } catch (_: Throwable) { null }
+    } catch (_: Throwable) {
+        null
+    }
 }
