@@ -63,9 +63,20 @@ class PluginManager(private val ctx: Context) {
             val loader = DexClassLoader(jar.absolutePath, dir.absolutePath, null, ctx.classLoader)
             val clazz = loader.loadClass(internalName)
             val plugin = clazz.getDeclaredConstructor().newInstance() as BasePlugin
-            plugin.load(ctx)
+
+            // context সেট করা (রিফ্লেকশন দিয়ে, যাতে কোনো API mismatch না হয়)
+            try {
+                val f = BasePlugin::class.java.getDeclaredField("context")
+                f.isAccessible = true
+                f.set(plugin, ctx)
+            } catch (_: Throwable) {
+            }
+
+            // load() কোনো প্যারামিটার নেয় না
+            plugin.load()
+
             plugins[displayName] = plugin
-            mainApis.addAll(plugin.mainApis)
+            plugin.mainApis?.let { mainApis.addAll(it) }
         } catch (_: Throwable) {
         }
     }
