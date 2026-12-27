@@ -64,7 +64,7 @@ class PluginManager(private val ctx: Context) {
             val clazz = loader.loadClass(internalName)
             val plugin = clazz.getDeclaredConstructor().newInstance() as BasePlugin
 
-            // context সেট করা (রিফ্লেকশন দিয়ে, যাতে কোনো API mismatch না হয়)
+            // context সেট করা (রিফ্লেকশন)
             try {
                 val f = BasePlugin::class.java.getDeclaredField("context")
                 f.isAccessible = true
@@ -72,12 +72,77 @@ class PluginManager(private val ctx: Context) {
             } catch (_: Throwable) {
             }
 
-            // load() কোনো প্যারামিটার নেয় না
+            // load() প্যারামিটার ছাড়া
             plugin.load()
 
             plugins[displayName] = plugin
-            plugin.mainApis?.let { mainApis.addAll(it) }
+            extractApis(plugin)
+            extractFromApiHolder()
         } catch (_: Throwable) {
+        }
+    }
+
+    private fun extractApis(plugin: BasePlugin) {
+        try {
+            var c: Class<*>? = plugin.javaClass
+            while (c != null && c != Any::class.java) {
+                for (f in c.declaredFields) {
+                    try {
+                        f.isAccessible = true
+                        addApiValues(f.get(plugin))
+                    } catch (_: Throwable) {}
+                }
+                for (m in c.declaredMethods) {
+                    if (m.parameterCount == 0 && m.name.startsWith("get")) {
+                        try {
+                            m.isAccessible = true
+                            addApiValues(m.invoke(plugin))
+                        } catch (_: Throwable) {}
+                    }
+                }
+                c = c.superclass
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun extractFromApiHolder() {
+        try {
+            val holder = Class.forName("com.lagradost.cloudstream3.APIHolder")
+            for (f in holder.declaredFields) {
+                try {
+                    f.isAccessible = true
+                    addApiValues(f.get(null))
+                } catch (_: Throwable) {}
+            }
+            val instance = try {
+                holder.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+            } catch (_: Throwable) {
+                null
+            }
+            if (instance != null) {
+                for (m in holder.declaredMethods) {
+                    if (m.parameterCount == 0) {
+                        try {
+                            m.isAccessible = true
+                            addApiValues(m.invoke(instance))
+                        } catch (_: Throwable) {}
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun addApiValues(value: Any?) {
+        when (value) {
+            is MainAPI -> if (!mainApis.contains(value)) mainApis.add(value)
+            is Collection<*> -> value.forEach { item ->
+                if (item is MainAPI && !mainApis.contains(item)) mainApis.add(item)
+            }
+            is Array<*> -> value.forEach { item ->
+                if (item is MainAPI && !mainApis.contains(item)) mainApis.add(item)
+            }
         }
     }
 
