@@ -630,12 +630,9 @@ class MainActivity : AppCompatActivity() {
         val name = (getProp(link, "name", "getName") as? String) ?: ""
         val source = (getProp(link, "source", "getSource") as? String) ?: apiName
         val quality = (getProp(link, "quality", "getQuality")?.toString()) ?: ""
-
         val typeRaw = (getProp(link, "type", "getType")?.toString() ?: "").lowercase()
         val isM3u8 = (getProp(link, "isM3u8", "isM3U8") as? Boolean) == true ||
-            typeRaw.contains("m3u8") ||
-            url.lowercase().contains(".m3u8")
-
+            typeRaw.contains("m3u8") || url.lowercase().contains(".m3u8")
         val isDash = typeRaw.contains("dash") || url.lowercase().contains(".mpd")
         val typeHint = when {
             isM3u8 -> "m3u8"
@@ -671,7 +668,6 @@ class MainActivity : AppCompatActivity() {
             for (api in candidates) {
                 if (foundLinks.isNotEmpty()) break
                 withContext(Dispatchers.IO) {
-                    // ১) load() থেকে videos চেক
                     try {
                         val loadResp = withTimeoutOrNull(8000L) { api.load(item.url) }
                         if (loadResp != null) {
@@ -685,34 +681,29 @@ class MainActivity : AppCompatActivity() {
                         }
                     } catch (_: Throwable) {}
 
-                    // ২) loadLinks() থেকে সব extractor লিংক সংগ্রহ
-                    var job: Job? = null
                     var callbacksDone = false
-                    job = launch(Dispatchers.IO) {
-                        try {
-                            api.loadLinks(item.url, false, {}) { link ->
-                                val p = extractLinkData(link, api.name)
-                                if (p != null && foundLinks.none { it.url == p.url }) {
-                                    foundLinks.add(p)
-                                }
+                    try {
+                        api.loadLinks(item.url, false, {}) { link ->
+                            val p = extractLinkData(link, api.name)
+                            if (p != null && foundLinks.none { it.url == p.url }) {
+                                foundLinks.add(p)
                             }
-                        } catch (t: Throwable) {
-                            lastError = "${api.name}: ${t.javaClass.simpleName}: ${t.message}"
-                        } finally {
-                            callbacksDone = true
                         }
+                    } catch (t: Throwable) {
+                        lastError = "${api.name}: ${t.javaClass.simpleName}: ${t.message}"
+                    } finally {
+                        callbacksDone = true
                     }
 
                     val start = System.currentTimeMillis()
                     while (System.currentTimeMillis() - start < 20000L) {
                         if (foundLinks.isNotEmpty() && callbacksDone) {
-                            delay(1000)
+                            delay(2500)
                             break
                         }
-                        if (callbacksDone && System.currentTimeMillis() - start > 6000L) break
+                        if (callbacksDone && System.currentTimeMillis() - start > 7000L) break
                         delay(200)
                     }
-                    job?.cancel()
                 }
             }
 
@@ -724,30 +715,49 @@ class MainActivity : AppCompatActivity() {
                 return@launch
             }
 
-            if (foundLinks.size == 1) {
-                openPlayer(foundLinks[0])
-            } else {
-                val labels = foundLinks.mapIndexed { idx, l ->
-                    val q = if (l.quality.isNotBlank()) " [${l.quality}]" else ""
-                    val t = l.name.ifBlank { l.source.ifBlank { "Link ${idx + 1}" } }
-                    val type = if (l.typeHint == "m3u8") " (HLS)" else ""
-                    "$t$q$type"
-                }.toTypedArray()
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Select link: ${item.name}")
-                    .setItems(labels) { _, which -> openPlayer(foundLinks[which]) }
-                    .setNegativeButton("Cancel", null)
-                    .show()
-            }
+            openPlayer(item.name, foundLinks)
         }
     }
 
-    private fun openPlayer(link: PlayableLink) {
+    private fun openPlayer(title: String, links: List<PlayableLink>) {
+        val first = links[0]
+
+        val urls = ArrayList<String>()
+        val names = ArrayList<String>()
+        val referers = ArrayList<String>()
+        val hints = ArrayList<String>()
+        val headersList = ArrayList<HashMap<String, String>>()
+
+        for (l in links) {
+            urls.add(l.url)
+            val label = buildString {
+                if (l.source.isNotBlank()) append(l.source)
+                if (l.quality.isNotBlank()) {
+                    if (isNotEmpty()) append(" ")
+                    append("[${l.quality}]")
+                }
+                if (l.name.isNotBlank() && !l.name.equals(l.source, true)) {
+                    if (isNotEmpty()) append(" ")
+                    append(l.name)
+                }
+            }.ifBlank { "Source ${urls.size}" }
+            names.add(label)
+            referers.add(l.referer ?: "")
+            hints.add(l.typeHint)
+            headersList.add(l.headers)
+        }
+
         startActivity(Intent(this@MainActivity, PlayerActivity::class.java).apply {
-            putExtra("url", link.url)
-            putExtra("referer", link.referer)
-            putExtra("headers", link.headers)
-            putExtra("typeHint", link.typeHint)
+            putExtra("url", first.url)
+            putExtra("referer", first.referer)
+            putExtra("headers", first.headers)
+            putExtra("typeHint", first.typeHint)
+            putExtra("title", title)
+            putStringArrayListExtra("sourceUrls", urls)
+            putStringArrayListExtra("sourceNames", names)
+            putStringArrayListExtra("sourceReferers", referers)
+            putStringArrayListExtra("sourceHints", hints)
+            putExtra("sourceHeadersList", headersList)
         })
     }
 
