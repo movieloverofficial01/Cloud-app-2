@@ -50,40 +50,42 @@ class PluginManager(private val ctx: Context) {
     val pluginsByRepo = ConcurrentHashMap<String, MutableList<PluginInfo>>()
     private val mainApis = CopyOnWriteArrayList<MainAPI>()
     private val loadedPlugins = ConcurrentHashMap<String, BasePlugin>()
+    private val lastErrors = CopyOnWriteArrayList<String>()
 
     @Volatile var onUpdate: (() -> Unit)? = null
 
     init {
+        initCloudstreamContext()
         loadSavedRepos()
         autoLoadDownloadedJars()
     }
 
     fun allApis(): List<MainAPI> = mainApis.toList()
     fun apiCount(): Int = mainApis.size
+    fun apiNames(): List<String> = mainApis.map { it.name }.distinct()
+    fun errors(): List<String> = lastErrors.toList()
 
     fun isDownloaded(p: PluginInfo): Boolean = jarFile(p.name, p.internalName).exists()
 
     fun downloadedCountForRepo(repoUrl: String): Int {
-        val list = pluginsByRepo[repoUrl] ?: return countRepoFilesByName(repoUrl)
+        val list = pluginsByRepo[repoUrl] ?: return 0
         return list.count { isDownloaded(it) }
     }
 
-    private fun countRepoFilesByName(repoUrl: String): Int {
-        // fallback: cannot know repo without metadata, return 0
-        return 0
-    }
+    fun totalDownloadedCount(): Int =
+        pluginsByRepo.values.sumOf { list -> list.count { isDownloaded(it) } }
 
-    fun totalDownloadedCount(): Int {
-        return pluginsByRepo.values.sumOf { list -> list.count { isDownloaded(it) } }
-    }
-
-    fun totalPluginsCount(): Int {
-        return repos.sumOf { it.totalPlugins }.coerceAtLeast(pluginsByRepo.values.sumOf { it.size })
-    }
+    fun totalPluginsCount(): Int =
+        repos.sumOf { it.totalPlugins }.coerceAtLeast(pluginsByRepo.values.sumOf { it.size })
 
     private fun jarFile(name: String, internalName: String): File {
         val safe = (internalName.ifBlank { name }).replace(Regex("[^a-zA-Z0-9]"), "_") + ".jar"
         return File(pluginsDir, safe)
+    }
+
+    private fun logErr(msg: String) {
+        lastErrors.add(msg)
+        if (lastErrors.size > 30) lastErrors.removeAt(0)
     }
 
     private fun loadSavedRepos() {
@@ -100,9 +102,7 @@ class PluginManager(private val ctx: Context) {
                     totalPlugins = o.optInt("totalPlugins", 0)
                 )
                 val pl = o.optJSONArray("pluginLists")
-                if (pl != null) {
-                    for (j in 0 until pl.length()) r.pluginLists.add(pl.getString(j))
-                }
+                if (pl != null) for (j in 0 until pl.length()) r.pluginLists.add(pl.getString(j))
                 repos.add(r)
             }
         } catch (_: Throwable) {}
@@ -135,6 +135,7 @@ class PluginManager(private val ctx: Context) {
                 for (f in files) {
                     loadJarByScanning(f, f.nameWithoutExtension)
                 }
+                onUpdate?.invoke()
             } catch (_: Throwable) {}
         }.start()
     }
@@ -148,9 +149,7 @@ class PluginManager(private val ctx: Context) {
             val pluginListsArr = obj.optJSONArray("pluginLists")
             val plList = mutableListOf<String>()
             if (pluginListsArr != null) {
-                for (i in 0 until pluginListsArr.length()) {
-                    plList.add(pluginListsArr.getString(i))
-                }
+                for (i in 0 until pluginListsArr.length()) plList.add(pluginListsArr.getString(i))
             }
             val repo = RepoInfo(
                 url = norm,
@@ -164,7 +163,8 @@ class PluginManager(private val ctx: Context) {
             saveRepos()
             onUpdate?.invoke()
             true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            logErr("Repo add fail: ${t.message}")
             false
         }
     }
@@ -178,15 +178,12 @@ class PluginManager(private val ctx: Context) {
 
     suspend fun refreshAllRepos() = withContext(Dispatchers.IO) {
         initCloudstreamContext()
-        for (r in repos.toList()) {
-            refreshRepo(r)
-        }
+        for (r in repos.toList()) refreshRepo(r)
         onUpdate?.invoke()
     }
 
     private suspend fun refreshRepo(repo: RepoInfo) = withContext(Dispatchers.IO) {
         try {
-            // Update repo metadata (name/icon) from repo.json
             val body = httpGet(repo.url)
             if (body != null) {
                 val obj = JSONObject(body)
@@ -204,33 +201,34 @@ class PluginManager(private val ctx: Context) {
                     val p = arr.getJSONObject(i)
                     val tvTypes = mutableListOf<String>()
                     val tvArr = p.optJSONArray("tvTypes")
-                    if (tvArr != null) {
-                        for (k in 0 until tvArr.length()) tvTypes.add(tvArr.getString(k))
-                    }
-                    val info = PluginInfo(
-                        repoUrl = repo.url,
-                        name = p.optString("name", p.optString("internalName")),
-                        internalName = p.optString("internalName"),
-                        jarUrl = p.optString("url"),
-                        description = p.optString("description", ""),
-                        version = p.optInt("version", 0),
-                        language = p.optString("language", "en"),
-                        iconUrl = p.optString("iconUrl", "").takeIf { it.isNotBlank() },
-                        tvTypes = tvTypes,
-                        sizeKb = 0
+                    if (tvArr != null) for (k in 0 until tvArr.length()) tvTypes.add(tvArr.getString(k))
+                    list.add(
+                        PluginInfo(
+                            repoUrl = repo.url,
+                            name = p.optString("name", p.optString("internalName")),
+                            internalName = p.optString("internalName"),
+                            jarUrl = p.optString("url"),
+                            description = p.optString("description", ""),
+                            version = p.optInt("version", 0),
+                            language = p.optString("language", "en"),
+                            iconUrl = p.optString("iconUrl", "").takeIf { it.isNotBlank() },
+                            tvTypes = tvTypes
+                        )
                     )
-                    list.add(info)
                 }
             }
             repo.totalPlugins = list.size
             pluginsByRepo[repo.url] = list
             saveRepos()
             onUpdate?.invoke()
-        } catch (_: Throwable) {}
+        } catch (t: Throwable) {
+            logErr("Refresh fail: ${t.message}")
+        }
     }
 
     suspend fun downloadAndLoad(plugin: PluginInfo): Boolean = withContext(Dispatchers.IO) {
         try {
+            initCloudstreamContext()
             val jar = jarFile(plugin.name, plugin.internalName)
             if (jar.exists()) {
                 jar.setWritable(true)
@@ -245,7 +243,8 @@ class PluginManager(private val ctx: Context) {
             val ok = loadJarByScanning(jar, plugin.internalName)
             onUpdate?.invoke()
             ok
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            logErr("DL fail ${plugin.name}: ${t.message}")
             false
         }
     }
@@ -257,7 +256,6 @@ class PluginManager(private val ctx: Context) {
                 jar.setWritable(true)
                 jar.delete()
             }
-            // Remove APIs matching this plugin
             val toRemove = mainApis.filter {
                 it.name.equals(plugin.name, true) ||
                     it.javaClass.name.contains(plugin.internalName, true) ||
@@ -271,10 +269,14 @@ class PluginManager(private val ctx: Context) {
 
     private fun loadJarByScanning(jar: File, internalName: String): Boolean {
         return try {
+            initCloudstreamContext()
             val loader = DexClassLoader(jar.absolutePath, pluginsDir.absolutePath, null, ctx.classLoader)
-            val candidates = findClassCandidates(jar, internalName)
-            var lastErr: String? = null
+            val scanned = scanDexClasses(jar)
+            val candidates = findClassCandidates(scanned, internalName)
 
+            var loadedAny = false
+
+            // 1) BasePlugin লোড চেষ্টা
             for (className in candidates) {
                 try {
                     val clazz = loader.loadClass(className)
@@ -285,24 +287,33 @@ class PluginManager(private val ctx: Context) {
                         loadedPlugins[internalName] = plugin
                         collectApisFromHolder()
                         collectApisFromPlugin(plugin)
-                        return true
+                        loadedAny = true
+                        break
                     }
-                    if (MainAPI::class.java.isAssignableFrom(clazz)) {
+                } catch (_: Throwable) {}
+            }
+
+            // 2) সরাসরি MainAPI সাবক্লাস ইনস্ট্যান্টিয়েট (fallback)
+            for (className in scanned) {
+                try {
+                    val clazz = loader.loadClass(className)
+                    if (MainAPI::class.java.isAssignableFrom(clazz) && !clazz.isInterface) {
                         val api = clazz.getDeclaredConstructor().newInstance() as MainAPI
                         addApi(api)
-                        return true
+                        loadedAny = true
                     }
-                } catch (t: Throwable) {
-                    if (lastErr == null) lastErr = "${t.javaClass.simpleName}: ${t.message}"
-                }
+                } catch (_: Throwable) {}
             }
-            false
-        } catch (_: Throwable) {
+
+            collectApisFromHolder()
+            loadedAny
+        } catch (t: Throwable) {
+            logErr("Load fail $internalName: ${t.javaClass.simpleName}: ${t.message}")
             false
         }
     }
 
-    private fun findClassCandidates(jar: File, internalName: String): List<String> {
+    private fun findClassCandidates(scanned: List<String>, internalName: String): List<String> {
         val out = LinkedHashSet<String>()
         val clean = internalName.substringBefore(".jar").substringBefore("-")
         out.add(clean)
@@ -311,7 +322,6 @@ class PluginManager(private val ctx: Context) {
         out.add("${clean}Plugin")
         out.add("com.phisher98.$clean")
 
-        val scanned = scanDexClasses(jar)
         val needle = clean.lowercase()
         val sorted = scanned
             .filterNot { it.startsWith("com.lagradost.cloudstream3.") && !it.lowercase().contains(needle) }
@@ -379,6 +389,22 @@ class PluginManager(private val ctx: Context) {
             ((b[off + 3].toInt() and 0xFF) shl 24)
 
     private fun initCloudstreamContext() {
+        // CommonActivity.context
+        try {
+            val common = Class.forName("com.lagradost.cloudstream3.CommonActivity")
+            val inst = try { common.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null) } catch (_: Throwable) { null }
+            for (f in common.declaredFields) {
+                if (Context::class.java.isAssignableFrom(f.type)) {
+                    try {
+                        f.isAccessible = true
+                        val target = if (Modifier.isStatic(f.modifiers)) null else inst
+                        f.set(target, ctx)
+                    } catch (_: Throwable) {}
+                }
+            }
+        } catch (_: Throwable) {}
+
+        // APIHolder init
         try {
             val holder = Class.forName("com.lagradost.cloudstream3.APIHolder")
             val inst = try { holder.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null) } catch (_: Throwable) { null }
@@ -387,6 +413,23 @@ class PluginManager(private val ctx: Context) {
                     try {
                         m.isAccessible = true
                         if (m.parameterCount == 0) m.invoke(inst) else if (m.parameterCount == 1) m.invoke(inst, ctx)
+                    } catch (_: Throwable) {}
+                }
+            }
+        } catch (_: Throwable) {}
+
+        // app init (NiceHttp)
+        try {
+            val appCls = Class.forName("com.lagradost.cloudstream3.app")
+            val inst = try { appCls.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null) } catch (_: Throwable) { null }
+            for (m in appCls.declaredMethods) {
+                if (m.name.equals("init", true)) {
+                    try {
+                        m.isAccessible = true
+                        when (m.parameterCount) {
+                            0 -> m.invoke(inst)
+                            1 -> m.invoke(inst, ctx)
+                        }
                     } catch (_: Throwable) {}
                 }
             }
@@ -446,7 +489,9 @@ class PluginManager(private val ctx: Context) {
     }
 
     private fun addApi(api: MainAPI) {
-        if (!mainApis.contains(api)) mainApis.add(api)
+        if (mainApis.none { it.javaClass.name == api.javaClass.name }) {
+            mainApis.add(api)
+        }
     }
 
     suspend fun searchAll(query: String) = coroutineScope {
@@ -455,8 +500,20 @@ class PluginManager(private val ctx: Context) {
         apis.map { api ->
             async(Dispatchers.IO) {
                 try {
-                    withTimeoutOrNull(12000L) { api.search(query) ?: emptyList() } ?: emptyList()
-                } catch (_: Throwable) { emptyList() }
+                    val res = withTimeoutOrNull(15000L) { api.search(query) ?: emptyList() } ?: emptyList()
+                    if (res.isNotEmpty()) {
+                        // apiName ফিল্ড খালি থাকলে বসিয়ে দিই
+                        res.forEach { item ->
+                            try {
+                                if (item.apiName.isNullOrBlank()) item.apiName = api.name
+                            } catch (_: Throwable) {}
+                        }
+                    }
+                    res
+                } catch (t: Throwable) {
+                    logErr("${api.name}: ${t.javaClass.simpleName}: ${t.message}")
+                    emptyList()
+                }
             }
         }.awaitAll().flatten()
     }
