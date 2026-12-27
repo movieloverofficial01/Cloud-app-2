@@ -4,7 +4,9 @@ import android.os.Bundle
 import android.view.WindowManager
 import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.MediaItem
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 
 class PlayerActivity : AppCompatActivity() {
@@ -16,9 +18,30 @@ class PlayerActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val url = intent.getStringExtra("url") ?: run { finish(); return }
-        player = ExoPlayer.Builder(this).build()
+        val referer = intent.getStringExtra("referer")
+        val rawHeaders = intent.getSerializableExtra("headers") as? Map<*, *>
+        val headers = HashMap<String, String>()
+        rawHeaders?.forEach { (k, v) ->
+            if (k != null && v != null) headers[k.toString()] = v.toString()
+        }
+        if (!referer.isNullOrBlank()) {
+            headers["Referer"] = referer
+            headers["Origin"] = referer
+        }
 
-        val view = PlayerView(this).apply { player = this@PlayerActivity.player }
+        val dataSourceFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setDefaultRequestProperties(headers)
+            .setUserAgent("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+
+        player = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .build()
+
+        val view = PlayerView(this).apply {
+            player = this@PlayerActivity.player
+            useController = true
+        }
         setContentView(view)
 
         player.setMediaItem(MediaItem.fromUri(url))
@@ -29,12 +52,14 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        pos = player.currentPosition
-        player.pause()
+        if (::player.isInitialized) {
+            pos = player.currentPosition
+            player.pause()
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        player.release()
+        if (::player.isInitialized) player.release()
     }
 }
