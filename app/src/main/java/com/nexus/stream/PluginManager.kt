@@ -42,13 +42,13 @@ class PluginManager(private val ctx: Context) {
             initApiHolder()
             val body = httpGet(repoUrl)
             if (body == null) {
-                log("Repo empty response")
+                log("Repo load failed (HTTP error / empty)")
                 return@withContext
             }
             val obj = JSONObject(body)
             val lists = obj.optJSONArray("pluginLists")
             if (lists == null) {
-                log("No pluginLists (not CloudStream repo)")
+                log("No pluginLists found")
                 return@withContext
             }
             for (i in 0 until lists.length()) {
@@ -64,7 +64,10 @@ class PluginManager(private val ctx: Context) {
     private suspend fun loadPluginList(url: String) = withContext(Dispatchers.IO) {
         log("Plugin list...")
         try {
-            val body = httpGet(url) ?: return@withContext
+            val body = httpGet(url) ?: run {
+                log("Plugin list HTTP failed")
+                return@withContext
+            }
             val arr = JSONArray(body)
             log("Found ${arr.length()} plugins")
             for (i in 0 until arr.length()) {
@@ -84,15 +87,30 @@ class PluginManager(private val ctx: Context) {
     private fun loadPlugin(jarUrl: String, internalName: String, displayName: String) {
         if (plugins.containsKey(displayName)) return
         try {
-            val dir = File(ctx.filesDir, "plugins").apply { mkdirs() }
-            val jar = File(dir, displayName.replace(Regex("[^a-zA-Z0-9]"), "_") + ".jar")
-            if (!jar.exists() || jar.length() < 1000) {
+            val dir = File(ctx.filesDir, "plugins").apply {
+                mkdirs()
+                setWritable(true)
+            }
+            val safeName = displayName.replace(Regex("[^a-zA-Z0-9]"), "_") + ".jar"
+            val jar = File(dir, safeName)
+
+            // পুরনো writable jar থাকলে মুছে নতুন করে লিখি
+            if (jar.exists()) {
+                jar.setWritable(true)
+                if (jar.length() < 1000) jar.delete()
+            }
+
+            if (!jar.exists()) {
                 val bytes = httpGetBytes(jarUrl) ?: run {
                     log("DL fail: $displayName")
                     return
                 }
                 jar.writeBytes(bytes)
             }
+
+            // Android 14+ এর জন্য জরুরি: dex file read-only হতে হবে
+            jar.setReadable(true, false)
+            jar.setReadOnly()
 
             val loader = DexClassLoader(jar.absolutePath, dir.absolutePath, null, ctx.classLoader)
             val clazz = loader.loadClass(internalName)
@@ -214,13 +232,35 @@ class PluginManager(private val ctx: Context) {
         }.awaitAll().flatten()
     }
 
-    private fun httpGet(url: String): String? =
-        http.newCall(
-            Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
-        ).execute().use { it.body?.string() }
+    private fun httpGet(url: String): String? {
+        return try {
+            val resp = http.newCall(
+                Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
+            ).execute()
+            resp.use {
+                if (!it.isSuccessful) {
+                    log("HTTP ${it.code} for $url")
+                    return null
+                }
+                it.body?.string()
+            }
+        } catch (t: Throwable) {
+            log("HTTP err: ${t.message}")
+            null
+        }
+    }
 
-    private fun httpGetBytes(url: String): ByteArray? =
-        http.newCall(
-            Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
-        ).execute().use { it.body?.bytes() }
+    private fun httpGetBytes(url: String): ByteArray? {
+        return try {
+            val resp = http.newCall(
+                Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
+            ).execute()
+            resp.use {
+                if (!it.isSuccessful) return null
+                it.body?.bytes()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
 }
