@@ -9,7 +9,9 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.lagradost.cloudstream3.SearchResponse
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 class MainActivity : AppCompatActivity() {
@@ -17,6 +19,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var status: TextView
     private lateinit var logView: TextView
     private lateinit var repoInput: EditText
+    private lateinit var filterInput: EditText
     private lateinit var searchBox: EditText
     private val adapter = SearchAdapter()
     private var autoLoadDone = false
@@ -64,15 +67,26 @@ class MainActivity : AppCompatActivity() {
             text = "Load"
             setOnClickListener {
                 val url = repoInput.text.toString().trim()
+                val filter = filterInput.text.toString().trim()
                 if (url.isNotEmpty()) {
                     App.setRepoUrl(this@MainActivity, url)
-                    loadRepos(listOf(url))
+                    App.setFilter(this@MainActivity, filter)
+                    loadRepos(listOf(url), filter)
                 }
             }
         }
         repoRow.addView(repoInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         repoRow.addView(loadBtn)
         root.addView(repoRow)
+
+        filterInput = EditText(this).apply {
+            hint = "Plugin filter (e.g. TamilMV,VegaMovies)"
+            setHintTextColor(Color.GRAY)
+            setTextColor(Color.WHITE)
+            setSingleLine(true)
+            setText(App.getFilter(this@MainActivity))
+        }
+        root.addView(filterInput)
 
         val searchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -123,7 +137,7 @@ class MainActivity : AppCompatActivity() {
 
         if (pm.apiCount() == 0 && !autoLoadDone) {
             autoLoadDone = true
-            loadRepos(listOf(App.getRepoUrl(this)))
+            loadRepos(listOf(App.getRepoUrl(this)), App.getFilter(this))
         }
         updateStatus()
     }
@@ -138,11 +152,11 @@ class MainActivity : AppCompatActivity() {
         status.text = "APIs: ${pm.apiCount()} | ${msg.take(45)}"
     }
 
-    private fun loadRepos(repos: List<String>) {
+    private fun loadRepos(repos: List<String>, filter: String) {
         lifecycleScope.launch {
             status.text = "Loading repositories..."
             for (repo in repos) {
-                pm.loadRepo(repo)
+                pm.loadRepo(repo, filter)
             }
             updateStatus()
         }
@@ -156,47 +170,58 @@ class MainActivity : AppCompatActivity() {
         }
         status.text = "Searching ${pm.apiCount()} APIs for '$q'..."
         lifecycleScope.launch {
-            val results = runCatching { pm.searchAll(q) }.getOrDefault(emptyList())
-            adapter.setAll(results)
-            status.text = "Found ${results.size} results"
+            try {
+                val results = withContext(Dispatchers.IO) {
+                    pm.searchAll(q)
+                }
+                adapter.setAll(results)
+                status.text = "Found ${results.size} results"
+            } catch (t: Throwable) {
+                status.text = "Search error: ${t.javaClass.simpleName}: ${t.message}"
+                appendLog("Search err: ${t.message}")
+            }
         }
     }
 
     private fun onResultClick(item: SearchResponse) {
         lifecycleScope.launch {
-            status.text = "Loading links: ${item.name}"
-            val apis = pm.allApis()
-            if (apis.isEmpty()) return@launch
-            val preferred = apis.filter { it.name == item.apiName }
-            val candidates = (preferred + apis.filterNot { it.name == item.apiName }).distinct()
+            try {
+                status.text = "Loading links: ${item.name}"
+                val apis = pm.allApis()
+                if (apis.isEmpty()) return@launch
+                val preferred = apis.filter { it.name == item.apiName }
+                val candidates = (preferred + apis.filterNot { it.name == item.apiName }).distinct()
 
-            var foundLink: PlayableLink? = null
-            for (api in candidates) {
-                if (foundLink != null) break
-                foundLink = withTimeoutOrNull(15000L) {
-                    var localLink: PlayableLink? = null
-                    try {
-                        api.loadLinks(item.url, false, {}) { link ->
-                            if (localLink == null) {
-                                val extracted = extractLinkData(link)
-                                if (extracted != null) localLink = extracted
+                var foundLink: PlayableLink? = null
+                for (api in candidates) {
+                    if (foundLink != null) break
+                    foundLink = withTimeoutOrNull(15000L) {
+                        var localLink: PlayableLink? = null
+                        try {
+                            api.loadLinks(item.url, false, {}) { link ->
+                                if (localLink == null) {
+                                    val extracted = extractLinkData(link)
+                                    if (extracted != null) localLink = extracted
+                                }
                             }
-                        }
-                    } catch (_: Throwable) {}
-                    localLink
+                        } catch (_: Throwable) {}
+                        localLink
+                    }
                 }
-            }
 
-            val link = foundLink
-            if (link != null) {
-                startActivity(Intent(this@MainActivity, PlayerActivity::class.java).apply {
-                    putExtra("url", link.url)
-                    putExtra("referer", link.referer)
-                    putExtra("headers", link.headers)
-                    putExtra("title", item.name)
-                })
-            } else {
-                status.text = "No playable links found"
+                val link = foundLink
+                if (link != null) {
+                    startActivity(Intent(this@MainActivity, PlayerActivity::class.java).apply {
+                        putExtra("url", link.url)
+                        putExtra("referer", link.referer)
+                        putExtra("headers", link.headers)
+                        putExtra("title", item.name)
+                    })
+                } else {
+                    status.text = "No playable links found"
+                }
+            } catch (t: Throwable) {
+                status.text = "Link error: ${t.message}"
             }
         }
     }
