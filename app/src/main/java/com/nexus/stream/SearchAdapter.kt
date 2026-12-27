@@ -30,9 +30,13 @@ class SearchAdapter : RecyclerView.Adapter<SearchAdapter.VH>() {
 
     override fun onBindViewHolder(holder: VH, position: Int) {
         val item = items[position]
-        holder.t.text = "${item.name}\n${item.apiName ?: ""}"
+        val title = try { item.name } catch (_: Throwable) { "Unknown" }
+        val api = try { item.apiName ?: "" } catch (_: Throwable) { "" }
+        holder.t.text = "$title\n$api"
         holder.itemView.setOnClickListener {
-            onClick?.invoke(item)
+            try {
+                onClick?.invoke(item)
+            } catch (_: Throwable) {}
         }
     }
 
