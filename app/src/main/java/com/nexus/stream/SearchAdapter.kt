@@ -30,7 +30,7 @@ class SearchAdapter : RecyclerView.Adapter<SearchAdapter.VH>() {
 
     override fun onBindViewHolder(holder: VH, position: Int) {
         val item = items[position]
-        holder.t.text = item.name
+        holder.t.text = "${item.name}\n${item.apiName ?: ""}"
         holder.itemView.setOnClickListener {
             onClick?.invoke(item)
         }
