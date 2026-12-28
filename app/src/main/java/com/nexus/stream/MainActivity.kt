@@ -650,32 +650,15 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun buildCleanSourceLabel(l: PlayableLink): String {
-        val src = l.source.trim()
+    private fun cleanSourceLabel(l: PlayableLink): String {
         val nm = l.name.trim()
-        val q = l.quality.trim()
+        val src = l.source.trim()
 
-        // CloudStream-এ name-ই আসল সোর্সের নাম (যেমন "(BDIX) Circle FTP [Domain]")
-        var label = when {
-            nm.isNotBlank() && (nm.contains("[") || !nm.equals(src, true)) -> nm
-            src.isNotBlank() -> src
-            else -> "Source"
+        // আসল সোর্সের নাম (যেমন "(BDIX) Circle FTP [Domain]") name-এ থাকে
+        if (nm.isNotBlank() && (nm.contains("[") || nm.contains("(") || !nm.equals(src, true))) {
+            return nm
         }
-
-        // name আর source দুটোতেই একই প্রোভাইডার নাম থাকলে ডুপ্লিকেট করব না
-        if (src.isNotBlank() && !label.contains(src.substringBefore("[").trim(), true) &&
-            !src.contains(label.substringBefore("[").trim(), true)
-        ) {
-            label = "$src $label"
-        }
-
-        if (q.isNotBlank() && !label.contains(q, true) &&
-            !q.equals("400", true) && !q.equals("401", true)
-        ) {
-            label = "$label • $q"
-        }
-
-        return label.ifBlank { "Source" }
+        return src.ifBlank { "Source" }
     }
 
     private fun onResultClick(item: SearchResponse) {
@@ -757,7 +740,7 @@ class MainActivity : AppCompatActivity() {
 
         for (l in links) {
             urls.add(l.url)
-            names.add(buildCleanSourceLabel(l))
+            names.add(cleanSourceLabel(l))
             referers.add(l.referer ?: "")
             hints.add(l.typeHint)
             headersList.add(l.headers)
