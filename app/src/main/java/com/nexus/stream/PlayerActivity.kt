@@ -5,9 +5,11 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.Drawable
@@ -15,12 +17,16 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.media.AudioManager
 import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -69,48 +75,53 @@ class PlayerActivity : AppCompatActivity() {
         var name: String,
         val referer: String?,
         val headers: HashMap<String, String>,
-        var typeHint: String,
-        var supportsRange: Boolean? = null
+        var typeHint: String
     )
 
     private data class ProbeResult(
         val valid: Boolean,
         val finalUrl: String,
         val typeHint: String,
-        val reason: String,
-        val supportsRange: Boolean = true
+        val reason: String
     )
 
-    private data class AudioTrackItem(
-        val groupIndex: Int,
-        val trackIndex: Int,
-        val group: Tracks.Group,
+    private data class AudioOption(
         val label: String,
-        val selected: Boolean
-    )
-
-    private data class SubtitleItem(
-        val label: String,
-        val group: Tracks.Group?,
-        val trackIndex: Int,
         val selected: Boolean,
-        val action: String = "track" // track / load_file / load_internet / first_available
+        val mpIndex: Int? = null,
+        val exoGroup: Tracks.Group? = null,
+        val exoTrackIndex: Int? = null
     )
 
-    private lateinit var player: ExoPlayer
+    private data class SubtitleOption(
+        val label: String,
+        val selected: Boolean,
+        val action: String = "track",
+        val mpIndex: Int? = null,
+        val exoGroup: Tracks.Group? = null,
+        val exoTrackIndex: Int? = null
+    )
+
+    private lateinit var root: FrameLayout
+    private lateinit var textureView: TextureView
     private lateinit var playerView: PlayerView
     private lateinit var webView: WebView
-    private lateinit var root: FrameLayout
+
+    private var player: ExoPlayer? = null
+    private var mediaPlayer: MediaPlayer? = null
+    private var activeEngine = "none" // "exo" / "mp"
+    private var pendingMpStart: (() -> Unit)? = null
 
     // Controls
-    private lateinit var controlsOverlay: FrameLayout
+    private lateinit var controlsRoot: FrameLayout
     private lateinit var topBar: LinearLayout
-    private lateinit var titleText: TextView
-    private lateinit var centerBar: LinearLayout
-    private lateinit var rewindBtn: View
-    private lateinit var playPauseBtn: TextView
+    private lateinit var titleMain: TextView
+    private lateinit var titleSub: TextView
+    private lateinit var centerRow: LinearLayout
+    private lateinit var rewindBtn: SkipIconView
+    private lateinit var playPauseBtn: PlayPauseIconView
+    private lateinit var forwardBtn: SkipIconView
     private lateinit var centerSpinner: ProgressBar
-    private lateinit var forwardBtn: View
     private lateinit var bottomBar: LinearLayout
     private lateinit var posText: TextView
     private lateinit var seekBar: SeekBar
@@ -118,7 +129,7 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var lockBtn: LinearLayout
     private lateinit var resizeBtn: LinearLayout
     private lateinit var sourceBtn: LinearLayout
-    private lateinit var lockLabel: TextView
+    private lateinit var unlockOverlayBtn: TextView
 
     // Sources/Subtitles panel
     private lateinit var sourcesPanel: LinearLayout
@@ -126,16 +137,16 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var subtitlesListLayout: LinearLayout
     private lateinit var applyBtn: TextView
     private lateinit var cancelBtn: TextView
-    private var pendingSourceIndex: Int = 0
-    private var pendingSubtitle: SubtitleItem? = null
+    private var pendingSourceIndex = 0
+    private var pendingSubtitle: SubtitleOption? = null
 
     // Audio tracks panel
     private lateinit var audioPanel: LinearLayout
     private lateinit var audioListLayout: LinearLayout
     private lateinit var audioApplyBtn: TextView
     private lateinit var audioCancelBtn: TextView
-    private var pendingAudioIndex: Int = -1
-    private var audioItems: List<AudioTrackItem> = emptyList()
+    private var pendingAudioIndex = 0
+    private var audioOptions: List<AudioOption> = emptyList()
     private var returnToSourcesAfterAudio = false
 
     // Resolving overlay
@@ -157,24 +168,28 @@ class PlayerActivity : AppCompatActivity() {
     private var depth = 0
     private var controlsLocked = false
     private var controlsVisible = true
-    private var triedHlsRetry = false
     private var webViewVisible = false
     private var resolvingActive = false
     private var resolveJob: Job? = null
     private var isUserSeeking = false
-    private var autoTriedSeekSource = false
-    private var audioAutoFixed = false
+    private var resizeModeIndex = 0 // 0=FIT, 1=FILL, 2=ZOOM
+    private var lastVideoW = 0
+    private var lastVideoH = 0
+    private var isBuffering = false
+    private var durationMs = 0L
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val hideControlsRunnable = Runnable {
-        if (player.isPlaying && !controlsLocked && !resolvingActive && sourcesPanel.visibility != View.VISIBLE && audioPanel.visibility != View.VISIBLE) {
+        if (isPlayingNow() && !controlsLocked &&
+            sourcesPanel.visibility != View.VISIBLE && audioPanel.visibility != View.VISIBLE
+        ) {
             setControlsVisible(false)
         }
     }
     private val progressRunnable = object : Runnable {
         override fun run() {
-            updateSeekUI()
-            uiHandler.postDelayed(this, 500L)
+            updateProgressUI()
+            uiHandler.postDelayed(this, 300L)
         }
     }
 
@@ -251,6 +266,22 @@ class PlayerActivity : AppCompatActivity() {
 
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
 
+        // MediaPlayer surface (TextureView)
+        textureView = TextureView(this)
+        textureView.visibility = View.GONE
+        textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                val action = pendingMpStart
+                pendingMpStart = null
+                action?.invoke()
+            }
+            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {}
+            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
+            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
+        }
+        root.addView(textureView, FrameLayout.LayoutParams(-1, -1))
+
+        // ExoPlayer view
         playerView = PlayerView(this).apply {
             useController = false
             setShutterBackgroundColor(Color.BLACK)
@@ -270,34 +301,11 @@ class PlayerActivity : AppCompatActivity() {
 
         setContentView(root)
 
-        // TrackSelector + Audio Offload disable (reflection, compile-safe)
-        val trackSelector = DefaultTrackSelector(this)
-        disableAudioOffloadViaReflection(trackSelector)
-
-        val renderersFactory = DefaultRenderersFactory(this)
-
-        player = ExoPlayer.Builder(this, renderersFactory)
-            .setTrackSelector(trackSelector)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(createDataSourceFactory(baseHeaders)))
-            .build()
-
-        playerView.player = player
-        try {
-            player.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(C.USAGE_MEDIA)
-                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-                    .build(),
-                true
-            )
-            player.setHandleAudioBecomingNoisy(true)
-        } catch (_: Throwable) {}
-        player.volume = 1f
-
-        setupPlayerListener()
-
         root.setOnClickListener {
-            if (controlsLocked) return@setOnClickListener
+            if (controlsLocked) {
+                showUnlockHint()
+                return@setOnClickListener
+            }
             if (sourcesPanel.visibility == View.VISIBLE || audioPanel.visibility == View.VISIBLE) return@setOnClickListener
             setControlsVisible(!controlsVisible)
         }
@@ -309,36 +317,272 @@ class PlayerActivity : AppCompatActivity() {
         startSource(0)
     }
 
-    private fun disableAudioOffloadViaReflection(selector: DefaultTrackSelector) {
+    private fun createExoPlayer(): ExoPlayer {
+        val trackSelector = DefaultTrackSelector(this)
+        val renderersFactory = DefaultRenderersFactory(this)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+
+        val p = ExoPlayer.Builder(this, renderersFactory)
+            .setTrackSelector(trackSelector)
+            .build()
+
         try {
-            val prefsClass = Class.forName("androidx.media3.exoplayer.audio.AudioOffloadPreferences")
-            val builderClass = Class.forName("androidx.media3.exoplayer.audio.AudioOffloadPreferences\$Builder")
-            val builder = builderClass.getDeclaredConstructor().newInstance()
-            val setMode = builderClass.getMethod("setAudioOffloadMode", Int::class.javaPrimitiveType)
-            setMode.invoke(builder, 0) // AUDIO_OFFLOAD_MODE_DISABLED
-            val prefs = builderClass.getMethod("build").invoke(builder)
-            val setPrefs = selector.javaClass.methods.firstOrNull {
-                it.name == "setAudioOffloadPreferences" && it.parameterCount == 1
-            }
-            setPrefs?.invoke(selector, prefs)
+            p.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                    .build(),
+                true
+            )
         } catch (_: Throwable) {}
+        p.volume = 1f
+        p.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                when (playbackState) {
+                    Player.STATE_BUFFERING -> setBuffering(true)
+                    Player.STATE_READY -> {
+                        setBuffering(false)
+                        durationMs = try { p.duration } catch (_: Throwable) { C.TIME_UNSET }
+                        acceptPlayback()
+                    }
+                    Player.STATE_ENDED -> {
+                        setBuffering(false)
+                        playPauseBtn.setPlaying(false)
+                    }
+                    else -> {}
+                }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                playPauseBtn.setPlaying(isPlaying)
+                if (isPlaying) scheduleHideControls()
+                else {
+                    uiHandler.removeCallbacks(hideControlsRunnable)
+                    if (!controlsLocked) setControlsVisible(true)
+                }
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                if (activeEngine != "exo") return
+                if (sourcesPanel.visibility == View.VISIBLE) refreshSourcesPanel()
+                if (audioPanel.visibility == View.VISIBLE) {
+                    collectExoAudioTracks()
+                    refreshAudioPanel()
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val codeName = error.errorCodeName
+                val cause = error.cause?.message ?: error.message
+                val src = sources.getOrNull(currentSourceIndex)
+                if (src != null && activeEngine == "exo") {
+                    // Fallback to MediaPlayer for progressive video if ExoPlayer failed
+                    if (src.typeHint != "m3u8" && src.typeHint != "dash") {
+                        startMediaPlayer(src.url, src.headers)
+                        return
+                    }
+                }
+                rejectCurrentCandidate("Play failed: $codeName - $cause")
+            }
+        })
+        return p
     }
 
-    private fun createDataSourceFactory(headers: Map<String, String>): DefaultHttpDataSource.Factory {
-        return DefaultHttpDataSource.Factory()
+    private fun isPlayingNow(): Boolean {
+        return when (activeEngine) {
+            "mp" -> try { mediaPlayer?.isPlaying == true } catch (_: Throwable) { false }
+            "exo" -> try { player?.isPlaying == true } catch (_: Throwable) { false }
+            else -> false
+        }
+    }
+
+    private fun startExoPlayback(url: String, typeHint: String, headers: Map<String, String>) {
+        stopEngines()
+        activeEngine = "exo"
+
+        textureView.visibility = View.GONE
+        playerView.visibility = View.VISIBLE
+
+        val p = createExoPlayer()
+        player = p
+        playerView.player = p
+
+        val dataSourceFactory = DefaultHttpDataSource.Factory()
             .setDefaultRequestProperties(headers)
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(25000)
             .setReadTimeoutMs(25000)
+
+        val itemBuilder = MediaItem.Builder().setUri(url)
+        val lower = url.lowercase()
+        val isHls = typeHint == "m3u8" || lower.contains(".m3u8")
+        val isDash = typeHint == "dash" || lower.contains(".mpd")
+
+        val mediaSource = when {
+            isHls -> {
+                itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                HlsMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
+            }
+            isDash -> {
+                itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
+                DashMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
+            }
+            else -> ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
+        }
+
+        p.setMediaSource(mediaSource)
+        p.prepare()
+        p.playWhenReady = true
+        p.volume = 1f
+        setBuffering(true)
     }
 
-    // ---------------- Resolving UI ----------------
+    private fun startMediaPlayer(url: String, headers: Map<String, String>) {
+        stopEngines()
+        activeEngine = "mp"
+
+        playerView.visibility = View.GONE
+        textureView.visibility = View.VISIBLE
+
+        val doStart = {
+            try {
+                val mp = MediaPlayer()
+                mediaPlayer = mp
+                mp.setAudioStreamType(AudioManager.STREAM_MUSIC)
+                mp.setVolume(1f, 1f)
+                mp.setSurface(Surface(textureView.surfaceTexture))
+
+                val headerMap = HashMap<String, String>()
+                headers.forEach { (k, v) -> if (v.isNotBlank()) headerMap[k] = v }
+
+                mp.setDataSource(this, Uri.parse(url), headerMap)
+
+                mp.setOnPreparedListener { player ->
+                    player.start()
+                    player.setVolume(1f, 1f)
+                    durationMs = player.duration.toLong()
+                    setBuffering(false)
+                    acceptPlayback()
+                    try {
+                        val vw = player.videoWidth
+                        val vh = player.videoHeight
+                        if (vw > 0 && vh > 0) {
+                            lastVideoW = vw
+                            lastVideoH = vh
+                            applyTextureTransform()
+                        }
+                    } catch (_: Throwable) {}
+                }
+
+                mp.setOnVideoSizeChangedListener { _, width, height ->
+                    lastVideoW = width
+                    lastVideoH = height
+                    applyTextureTransform()
+                }
+
+                mp.setOnInfoListener { _, what, _ ->
+                    when (what) {
+                        MediaPlayer.MEDIA_INFO_BUFFERING_START -> setBuffering(true)
+                        MediaPlayer.MEDIA_INFO_BUFFERING_END -> setBuffering(false)
+                    }
+                    true
+                }
+
+                mp.setOnSeekCompleteListener {
+                    if (!isUserSeeking) updateProgressUI()
+                }
+
+                mp.setOnCompletionListener {
+                    playPauseBtn.setPlaying(false)
+                    setBuffering(false)
+                }
+
+                mp.setOnErrorListener { _, what, extra ->
+                    // Fallback to ExoPlayer if MediaPlayer fails
+                    val src = sources.getOrNull(currentSourceIndex)
+                    if (src != null) {
+                        startExoPlayback(url, src.typeHint, headers)
+                    } else {
+                        rejectCurrentCandidate("MediaPlayer error $what/$extra")
+                    }
+                    true
+                }
+
+                setBuffering(true)
+                mp.prepareAsync()
+            } catch (t: Throwable) {
+                val src = sources.getOrNull(currentSourceIndex)
+                if (src != null) {
+                    startExoPlayback(url, src.typeHint, headers)
+                } else {
+                    rejectCurrentCandidate("MP init failed: ${t.message}")
+                }
+            }
+        }
+
+        if (textureView.isAvailable) {
+            doStart()
+        } else {
+            pendingMpStart = doStart
+        }
+    }
+
+    private fun stopEngines() {
+        try {
+            player?.stop()
+            player?.release()
+        } catch (_: Throwable) {}
+        player = null
+
+        try {
+            mediaPlayer?.stop()
+            mediaPlayer?.release()
+        } catch (_: Throwable) {}
+        mediaPlayer = null
+
+        activeEngine = "none"
+        durationMs = 0L
+    }
+
+    private fun applyTextureTransform() {
+        if (lastVideoW <= 0 || lastVideoH <= 0) return
+        val viewW = textureView.width.toFloat()
+        val viewH = textureView.height.toFloat()
+        if (viewW <= 0f || viewH <= 0f) return
+
+        val videoRatio = lastVideoW.toFloat() / lastVideoH.toFloat()
+        val viewRatio = viewW / viewH
+        val matrix = Matrix()
+
+        when (resizeModeIndex) {
+            0 -> { // FIT
+                if (videoRatio > viewRatio) {
+                    matrix.setScale(1f, (viewRatio / videoRatio), viewW / 2f, viewH / 2f)
+                } else {
+                    matrix.setScale((videoRatio / viewRatio), 1f, viewW / 2f, viewH / 2f)
+                }
+            }
+            1 -> { // FILL (stretch)
+                matrix.reset()
+            }
+            2 -> { // ZOOM (center crop)
+                if (videoRatio > viewRatio) {
+                    matrix.setScale((videoRatio / viewRatio), 1f, viewW / 2f, viewH / 2f)
+                } else {
+                    matrix.setScale(1f, (viewRatio / videoRatio), viewW / 2f, viewH / 2f)
+                }
+            }
+        }
+        textureView.setTransform(matrix)
+    }
+
+    // ---------------- UI: Resolving Overlay ----------------
 
     private fun buildResolvingOverlay() {
         resolvingOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#CC000000"))
+            setBackgroundColor(Color.parseColor("#E6000000"))
             visibility = View.GONE
             setPadding(dp(24), dp(24), dp(24), dp(24))
         }
@@ -346,12 +590,12 @@ class PlayerActivity : AppCompatActivity() {
             isIndeterminate = true
             indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#4B7BFF"))
         }
-        resolvingOverlay.addView(spinner, LinearLayout.LayoutParams(dp(52), dp(52)))
+        resolvingOverlay.addView(spinner, LinearLayout.LayoutParams(dp(48), dp(48)))
 
         resolvingText = TextView(this).apply {
-            text = "লিংক খোঁজা হচ্ছে... অপেক্ষা করুন"
+            text = "লিংক খোঁজা হচ্ছে..."
             setTextColor(Color.WHITE)
-            textSize = 15f
+            textSize = 14f
             gravity = Gravity.CENTER
             setPadding(0, dp(12), 0, dp(8))
         }
@@ -372,95 +616,110 @@ class PlayerActivity : AppCompatActivity() {
         root.addView(resolvingOverlay, FrameLayout.LayoutParams(-1, -1))
     }
 
-    // ---------------- Player Controls (Thick/Bold) ----------------
+    // ---------------- UI: CloudStream-like Controls ----------------
 
-    private fun makeCircleBg(fill: Int, strokeColor: Int = Color.WHITE, strokeDp: Int = 2): GradientDrawable =
-        GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(fill)
-            setStroke(dp(strokeDp), strokeColor)
-        }
+    private fun gradientScrim(topToBottom: Boolean): GradientDrawable {
+        return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, if (topToBottom) {
+            intArrayOf(Color.parseColor("#B3000000"), Color.parseColor("#00000000"))
+        } else {
+            intArrayOf(Color.parseColor("#00000000"), Color.parseColor("#CC000000"))
+        })
+    }
 
     private fun buildPlayerControls() {
-        controlsOverlay = FrameLayout(this)
-        root.addView(controlsOverlay, FrameLayout.LayoutParams(-1, -1))
+        controlsRoot = FrameLayout(this)
+        root.addView(controlsRoot, FrameLayout.LayoutParams(-1, -1))
+        controlsRoot.setOnClickListener {
+            if (!controlsLocked) setControlsVisible(!controlsVisible)
+        }
 
         // Top bar
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#66000000"))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = gradientScrim(true)
+            setPadding(dp(12), dp(10), dp(12), dp(24))
         }
         topBar.addView(TextView(this).apply {
             text = "←"
-            textSize = 28f
+            textSize = 24f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
-            setPadding(dp(4), 0, dp(14), 0)
+            setPadding(dp(8), dp(4), dp(16), dp(4))
             setOnClickListener { finish() }
         })
-        titleText = TextView(this).apply {
+
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+        }
+        titleMain = TextView(this).apply {
             text = movieTitle
             setTextColor(Color.WHITE)
-            textSize = 15f
+            textSize = 16f
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
         }
-        topBar.addView(titleText, LinearLayout.LayoutParams(0, -2, 1f))
-        topBar.addView(View(this), LinearLayout.LayoutParams(dp(40), dp(1)))
-        controlsOverlay.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        titleSub = TextView(this).apply {
+            text = ""
+            setTextColor(Color.parseColor("#CCCCCC"))
+            textSize = 12f
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(2), 0, 0)
+        }
+        titleCol.addView(titleMain)
+        titleCol.addView(titleSub)
+        topBar.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f))
+        // balance back button
+        topBar.addView(View(this), LinearLayout.LayoutParams(dp(48), dp(1)))
 
-        // Center controls
-        centerBar = LinearLayout(this).apply {
+        controlsRoot.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+
+        // Center controls (clean CloudStream style: no bulky circles, canvas icons)
+        centerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
 
-        rewindBtn = SkipCircleView(this, forward = false, seconds = 10).apply {
+        rewindBtn = SkipIconView(this, forward = false, seconds = 10).apply {
             setOnClickListener { seekBy(-10_000L) }
         }
-        centerBar.addView(rewindBtn, LinearLayout.LayoutParams(dp(92), dp(92)).apply {
-            rightMargin = dp(26)
+        centerRow.addView(rewindBtn, LinearLayout.LayoutParams(dp(72), dp(72)).apply {
+            rightMargin = dp(28)
         })
 
         val playContainer = FrameLayout(this)
-        playPauseBtn = TextView(this).apply {
-            text = "▶"
-            textSize = 38f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            includeFontPadding = false
-            background = makeCircleBg(Color.parseColor("#33000000"), Color.WHITE, 3)
+        playPauseBtn = PlayPauseIconView(this).apply {
             setOnClickListener { togglePlayPause() }
         }
-        playContainer.addView(playPauseBtn, FrameLayout.LayoutParams(dp(84), dp(84), Gravity.CENTER))
+        playContainer.addView(playPauseBtn, FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER))
 
         centerSpinner = ProgressBar(this).apply {
             isIndeterminate = true
             indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#4B7BFF"))
             visibility = View.GONE
         }
-        playContainer.addView(centerSpinner, FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER))
-        centerBar.addView(playContainer)
+        playContainer.addView(centerSpinner, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
+        centerRow.addView(playContainer)
 
-        forwardBtn = SkipCircleView(this, forward = true, seconds = 10).apply {
+        forwardBtn = SkipIconView(this, forward = true, seconds = 10).apply {
             setOnClickListener { seekBy(10_000L) }
         }
-        centerBar.addView(forwardBtn, LinearLayout.LayoutParams(dp(92), dp(92)).apply {
-            leftMargin = dp(26)
+        centerRow.addView(forwardBtn, LinearLayout.LayoutParams(dp(72), dp(72)).apply {
+            leftMargin = dp(28)
         })
 
-        controlsOverlay.addView(centerBar, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        controlsRoot.addView(centerRow, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
 
         // Bottom bar
         bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#66000000"))
-            setPadding(dp(16), dp(10), dp(16), dp(14))
+            background = gradientScrim(false)
+            setPadding(dp(16), dp(28), dp(16), dp(10))
         }
 
         val seekRow = LinearLayout(this).apply {
@@ -470,25 +729,19 @@ class PlayerActivity : AppCompatActivity() {
         posText = TextView(this).apply {
             text = "00:00"
             setTextColor(Color.WHITE)
-            textSize = 15f
+            textSize = 13f
             setTypeface(null, Typeface.BOLD)
-            setPadding(0, 0, dp(12), 0)
+            setPadding(0, 0, dp(10), 0)
         }
         seekBar = SeekBar(this).apply {
-            progressDrawable = buildThickSeekBarDrawable()
-            thumb = buildThumbDrawable()
+            progressDrawable = buildThinSeekBarDrawable()
+            thumb = buildSmallThumbDrawable()
             splitTrack = false
-            progressTintList = ColorStateList.valueOf(Color.WHITE)
-            thumbTintList = ColorStateList.valueOf(Color.WHITE)
-            minHeight = dp(44)
+            minHeight = dp(32)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                    if (fromUser) {
-                        val dur = player.duration
-                        if (dur > 0 && dur != C.TIME_UNSET) {
-                            val pos = (dur * progress / 1000L)
-                            posText.text = formatTime(pos)
-                        }
+                    if (fromUser && durationMs > 0) {
+                        posText.text = formatTime(durationMs * progress / 1000L)
                     }
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {
@@ -496,143 +749,120 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 override fun onStopTrackingTouch(sb: SeekBar?) {
                     isUserSeeking = false
-                    val dur = player.duration
-                    if (dur > 0 && dur != C.TIME_UNSET && sb != null) {
-                        val target = (dur * sb.progress / 1000L).coerceAtLeast(0L)
-                        player.seekTo(target)
-                        posText.text = formatTime(target)
-                        scheduleHideControls()
+                    if (durationMs > 0 && sb != null) {
+                        val target = durationMs * sb.progress / 1000L
+                        seekTo(target)
                     }
+                    scheduleHideControls()
                 }
             })
         }
         seekRow.addView(posText)
-        seekRow.addView(seekBar, LinearLayout.LayoutParams(0, dp(48), 1f))
+        seekRow.addView(seekBar, LinearLayout.LayoutParams(0, dp(36), 1f))
         durText = TextView(this).apply {
             text = "00:00"
             setTextColor(Color.WHITE)
-            textSize = 15f
+            textSize = 13f
             setTypeface(null, Typeface.BOLD)
-            setPadding(dp(12), 0, 0, 0)
+            setPadding(dp(10), 0, 0, 0)
         }
         seekRow.addView(durText)
         bottomBar.addView(seekRow)
 
+        // Bottom action row (transparent, clean CloudStream style)
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, 0)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
         }
 
-        lockBtn = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#22FFFFFF"))
-                cornerRadius = dp(14).toFloat()
-            }
-            setOnClickListener {
-                controlsLocked = !controlsLocked
-                lockLabel.text = if (controlsLocked) "Locked" else "Lock"
-                if (controlsLocked) setControlsVisible(false)
-            }
+        lockBtn = buildBottomAction("🔒", "Lock") {
+            toggleLock()
         }
-        lockBtn.addView(TextView(this).apply {
-            text = "🔒"
-            textSize = 22f
-            setTextColor(Color.WHITE)
-        })
-        lockLabel = TextView(this).apply {
-            text = "Lock"
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            setTypeface(null, Typeface.BOLD)
-            setPadding(dp(8), 0, 0, 0)
-        }
-        lockBtn.addView(lockLabel)
-        actionRow.addView(lockBtn, LinearLayout.LayoutParams(0, dp(52), 1f).apply { rightMargin = dp(8) })
+        actionRow.addView(lockBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
 
-        resizeBtn = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#22FFFFFF"))
-                cornerRadius = dp(14).toFloat()
-            }
-            setOnClickListener { cycleResizeMode() }
+        resizeBtn = buildBottomAction("⛶", "Resize") {
+            cycleResizeMode()
         }
-        resizeBtn.addView(TextView(this).apply {
-            text = "⛶"
-            textSize = 22f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-        })
-        resizeBtn.addView(TextView(this).apply {
-            text = "Resize"
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            setTypeface(null, Typeface.BOLD)
-            setPadding(dp(8), 0, 0, 0)
-        })
-        actionRow.addView(resizeBtn, LinearLayout.LayoutParams(0, dp(52), 1f).apply { rightMargin = dp(8) })
+        actionRow.addView(resizeBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
 
-        sourceBtn = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#22FFFFFF"))
-                cornerRadius = dp(14).toFloat()
-            }
-            setOnClickListener { openSourcesPanel() }
+        sourceBtn = buildBottomAction("☰", "Source") {
+            openSourcesPanel()
         }
-        sourceBtn.addView(TextView(this).apply {
-            text = "☰"
-            textSize = 22f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-        })
-        sourceBtn.addView(TextView(this).apply {
-            text = "Source"
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            setTypeface(null, Typeface.BOLD)
-            setPadding(dp(8), 0, 0, 0)
-        })
-        actionRow.addView(sourceBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
+        actionRow.addView(sourceBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
 
         bottomBar.addView(actionRow)
-        controlsOverlay.addView(bottomBar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        controlsRoot.addView(bottomBar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+
+        // Unlock hint button (when locked)
+        unlockOverlayBtn = TextView(this).apply {
+            text = "🔒  Unlock"
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(20), dp(10), dp(20), dp(10))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#AA000000"))
+                cornerRadius = dp(24).toFloat()
+                setStroke(dp(1), Color.parseColor("#66FFFFFF"))
+            }
+            visibility = View.GONE
+            setOnClickListener {
+                controlsLocked = false
+                visibility = View.GONE
+                setControlsVisible(true)
+            }
+        }
+        root.addView(unlockOverlayBtn, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
     }
 
-    private fun buildThickSeekBarDrawable(): Drawable {
+    private fun buildBottomAction(icon: String, label: String, onClick: () -> Unit): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setOnClickListener { onClick() }
+            addView(TextView(this@PlayerActivity).apply {
+                text = icon
+                textSize = 18f
+                setTextColor(Color.WHITE)
+                includeFontPadding = false
+            })
+            addView(TextView(this@PlayerActivity).apply {
+                text = label
+                textSize = 14f
+                setTextColor(Color.WHITE)
+                setPadding(dp(8), 0, 0, 0)
+            })
+        }
+    }
+
+    private fun buildThinSeekBarDrawable(): Drawable {
         val track = GradientDrawable().apply {
             setColor(Color.parseColor("#55FFFFFF"))
-            cornerRadius = dp(3).toFloat()
-            setSize(0, dp(6))
+            cornerRadius = dp(2).toFloat()
+            setSize(0, dp(4))
         }
         val progress = GradientDrawable().apply {
             setColor(Color.WHITE)
-            cornerRadius = dp(3).toFloat()
-            setSize(0, dp(6))
+            cornerRadius = dp(2).toFloat()
+            setSize(0, dp(4))
         }
         return LayerDrawable(arrayOf(track, ClipDrawable(progress, Gravity.LEFT, ClipDrawable.HORIZONTAL)))
     }
 
-    private fun buildThumbDrawable(): Drawable = GradientDrawable().apply {
+    private fun buildSmallThumbDrawable(): Drawable = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
         setColor(Color.WHITE)
-        setSize(dp(22), dp(22))
+        setSize(dp(16), dp(16))
     }
 
-    private inner class SkipCircleView(
+    // CloudStream-style clean Skip (±10s) icon
+    private inner class SkipIconView(
         context: Context,
         private val forward: Boolean,
         private val seconds: Int
     ) : View(context) {
-        private val strokeW = dp(4).toFloat()
+        private val strokeW = dp(2).toFloat()
         private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             style = Paint.Style.STROKE
@@ -645,19 +875,26 @@ class PlayerActivity : AppCompatActivity() {
         }
         private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = dp(18).toFloat()
+            textSize = dp(14).toFloat()
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = Paint.Align.CENTER
+        }
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#33000000")
+            style = Paint.Style.FILL
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val cx = width / 2f
             val cy = height / 2f
-            val r = minOf(cx, cy) - strokeW * 1.8f
+            // subtle dark halo for visibility on bright video
+            canvas.drawCircle(cx, cy, dp(28).toFloat(), bgPaint)
+
+            val r = dp(22).toFloat()
             val rect = RectF(cx - r, cy - r, cx + r, cy + r)
 
-            val startAngle = if (forward) -55f else -125f
+            val startAngle = if (forward) -50f else -130f
             val sweepAngle = if (forward) 250f else -250f
             canvas.drawArc(rect, startAngle, sweepAngle, false, arcPaint)
 
@@ -670,7 +907,7 @@ class PlayerActivity : AppCompatActivity() {
             val dirY = Math.sin(tangent).toFloat()
             val perpX = -dirY
             val perpY = dirX
-            val size = dp(12).toFloat()
+            val size = dp(8).toFloat()
 
             val path = android.graphics.Path()
             path.moveTo(ex + dirX * size, ey + dirY * size)
@@ -682,8 +919,81 @@ class PlayerActivity : AppCompatActivity() {
             val text = seconds.toString()
             val bounds = Rect()
             textPaint.getTextBounds(text, 0, text.length, bounds)
-            canvas.drawText(text, cx, cy - bounds.exactCenterY(), textPaint)
+            canvas.drawText(text, cx, cy - bounds.exactCenterY() - dp(1), textPaint)
         }
+    }
+
+    // Crisp Canvas Play/Pause icon (no ugly font blocks)
+    private inner class PlayPauseIconView(context: Context) : View(context) {
+        private var playing = false
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#33000000")
+            style = Paint.Style.FILL
+        }
+
+        fun setPlaying(isPlaying: Boolean) {
+            if (playing != isPlaying) {
+                playing = isPlaying
+                invalidate()
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height / 2f
+            canvas.drawCircle(cx, cy, dp(28).toFloat(), bgPaint)
+
+            if (playing) {
+                // two clean vertical rounded bars
+                val barW = dp(7).toFloat()
+                val barH = dp(26).toFloat()
+                val gap = dp(8).toFloat()
+                val left = cx - gap / 2f - barW
+                val top = cy - barH / 2f
+                val rectL = RectF(left, top, left + barW, top + barH)
+                val rectR = RectF(cx + gap / 2f, top, cx + gap / 2f + barW, top + barH)
+                canvas.drawRoundRect(rectL, dp(2).toFloat(), dp(2).toFloat(), paint)
+                canvas.drawRoundRect(rectR, dp(2).toFloat(), dp(2).toFloat(), paint)
+            } else {
+                // clean rounded play triangle
+                val size = dp(24).toFloat()
+                val path = android.graphics.Path()
+                val left = cx - size * 0.42f
+                val right = cx + size * 0.58f
+                val top = cy - size * 0.55f
+                val bottom = cy + size * 0.55f
+                path.moveTo(left, top)
+                path.lineTo(right, cy)
+                path.lineTo(left, bottom)
+                path.close()
+                canvas.drawPath(path, paint)
+            }
+        }
+    }
+
+    private fun toggleLock() {
+        controlsLocked = !controlsLocked
+        if (controlsLocked) {
+            setControlsVisible(false)
+            showUnlockHint()
+        } else {
+            unlockOverlayBtn.visibility = View.GONE
+            setControlsVisible(true)
+        }
+    }
+
+    private fun showUnlockHint() {
+        if (!controlsLocked) return
+        unlockOverlayBtn.visibility = View.VISIBLE
+        unlockOverlayBtn.bringToFront()
+        uiHandler.postDelayed({
+            if (controlsLocked) unlockOverlayBtn.visibility = View.GONE
+        }, 2500L)
     }
 
     // ---------------- Sources / Subtitles Panel ----------------
@@ -691,7 +1001,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun buildSourcesPanel() {
         sourcesPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#F2050505"))
+            setBackgroundColor(Color.parseColor("#F7050505"))
             visibility = View.GONE
             setPadding(dp(20), dp(16), dp(20), dp(16))
         }
@@ -703,7 +1013,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         headerRow.addView(TextView(this).apply {
             text = "←"
-            textSize = 28f
+            textSize = 26f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
             setPadding(0, 0, dp(20), 0)
@@ -720,14 +1030,13 @@ class PlayerActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             setTypeface(null, Typeface.BOLD)
         })
-        val profileBtn = TextView(this).apply {
+        leftHeader.addView(TextView(this).apply {
             text = "   Profile 1  ⚙"
             textSize = 14f
             setTextColor(Color.parseColor("#CCCCCC"))
             setPadding(dp(4), dp(6), dp(8), dp(6))
             setOnClickListener { openAudioPanelFromSources() }
-        }
-        leftHeader.addView(profileBtn)
+        })
         headerRow.addView(leftHeader, LinearLayout.LayoutParams(0, -2, 1f))
 
         val rightHeader = LinearLayout(this).apply {
@@ -746,11 +1055,10 @@ class PlayerActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#CCCCCC"))
             setPadding(dp(4), dp(6), dp(8), dp(6))
             setOnClickListener {
-                val first = findFirstSubtitle()
+                val first = findFirstAvailableSubtitle()
                 if (first != null) {
                     pendingSubtitle = first
                     refreshSourcesPanel()
-                    Toast.makeText(this@PlayerActivity, "First subtitle selected", Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(this@PlayerActivity, "কোনো সাবটাইটেল ট্র্যাক নেই", Toast.LENGTH_SHORT).show()
                 }
@@ -782,20 +1090,6 @@ class PlayerActivity : AppCompatActivity() {
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
             setPadding(0, dp(12), 0, 0)
         }
-
-        val audioShortcut = TextView(this).apply {
-            text = "🎵 Audio tracks"
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            setTypeface(null, Typeface.BOLD)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#222222"))
-                cornerRadius = dp(6).toFloat()
-            }
-            setOnClickListener { openAudioPanelFromSources() }
-        }
-        footer.addView(audioShortcut, LinearLayout.LayoutParams(0, -2, 1f))
 
         cancelBtn = TextView(this).apply {
             text = "Cancel"
@@ -844,49 +1138,75 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun applySourcesAndSubtitle() {
-        // Apply subtitle
         applySubtitleSelection(pendingSubtitle)
-
         val targetSource = pendingSourceIndex
         val sourceChanged = targetSource != currentSourceIndex
         closeSourcesPanel()
-
         if (sourceChanged && targetSource in sources.indices) {
             startSource(targetSource)
         }
     }
 
-    private fun applySubtitleSelection(sub: SubtitleItem?) {
-        try {
-            val builder = player.trackSelectionParameters.buildUpon()
-            builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
-            if (sub != null && sub.group != null && sub.action == "track") {
-                builder.addOverride(TrackSelectionOverride(sub.group.mediaTrackGroup, sub.trackIndex))
-            } else if (sub != null && sub.action == "first_available") {
-                val first = findFirstSubtitle()
-                if (first?.group != null) {
-                    builder.addOverride(TrackSelectionOverride(first.group.mediaTrackGroup, first.trackIndex))
+    private fun applySubtitleSelection(sub: SubtitleOption?) {
+        if (activeEngine == "mp") {
+            val mp = mediaPlayer ?: return
+            try {
+                if (sub == null || sub.action == "none") {
+                    // try deselect all text tracks
+                    val info = mp.trackInfo
+                    for ((idx, ti) in info.withIndex()) {
+                        if (isTextTrack(ti)) deselectMpTrack(idx)
+                    }
+                } else if (sub.mpIndex != null) {
+                    selectMpTrack(sub.mpIndex)
                 }
-            }
-            player.trackSelectionParameters = builder.build()
-        } catch (_: Throwable) {}
+            } catch (_: Throwable) {}
+            return
+        }
+
+        if (activeEngine == "exo") {
+            val p = player ?: return
+            try {
+                val builder = p.trackSelectionParameters.buildUpon()
+                builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                if (sub != null && sub.exoGroup != null && sub.exoTrackIndex != null && sub.action == "track") {
+                    builder.addOverride(TrackSelectionOverride(sub.exoGroup.mediaTrackGroup, sub.exoTrackIndex))
+                }
+                p.trackSelectionParameters = builder.build()
+            } catch (_: Throwable) {}
+        }
     }
 
-    private fun findFirstSubtitle(): SubtitleItem? {
-        try {
-            for (g in player.currentTracks.groups) {
-                if (g.type == C.TRACK_TYPE_TEXT && g.length > 0) {
-                    val f = g.getTrackFormat(0)
-                    return SubtitleItem(
-                        label = formatLanguage(f).ifBlank { "Subtitle" },
-                        group = g,
-                        trackIndex = 0,
-                        selected = true,
-                        action = "track"
-                    )
+    private fun findFirstAvailableSubtitle(): SubtitleOption? {
+        if (activeEngine == "mp") {
+            val mp = mediaPlayer ?: return null
+            return try {
+                for ((idx, ti) in mp.trackInfo.withIndex()) {
+                    if (isTextTrack(ti)) {
+                        val lang = formatLanguageRaw(ti.language ?: "")
+                        return SubtitleOption(lang.ifBlank { "Subtitle" }, true, "track", mpIndex = idx)
+                    }
                 }
-            }
-        } catch (_: Throwable) {}
+                null
+            } catch (_: Throwable) { null }
+        } else if (activeEngine == "exo") {
+            val p = player ?: return null
+            return try {
+                for (g in p.currentTracks.groups) {
+                    if (g.type == C.TRACK_TYPE_TEXT && g.length > 0) {
+                        val f = g.getTrackFormat(0)
+                        return SubtitleOption(
+                            formatLanguage(f).ifBlank { "Subtitle" },
+                            true,
+                            "track",
+                            exoGroup = g,
+                            exoTrackIndex = 0
+                        )
+                    }
+                }
+                null
+            } catch (_: Throwable) { null }
+        }
         return null
     }
 
@@ -911,98 +1231,136 @@ class PlayerActivity : AppCompatActivity() {
 
         subtitlesListLayout.removeAllViews()
 
-        // Current embedded subtitle tracks
-        val subs = mutableListOf<SubtitleItem>()
-        var currentSelectedSub: SubtitleItem? = null
-
-        // None
-        val noneSelected = pendingSubtitle == null && !hasSelectedTextTrack()
-        subs.add(
-            SubtitleItem(
-                label = "No Subtitles",
-                group = null,
-                trackIndex = -1,
-                selected = noneSelected || (pendingSubtitle?.action == "none"),
-                action = "none"
-            )
-        )
-
-        // Embedded tracks
-        val embedded = mutableListOf<SubtitleItem>()
-        try {
-            for (g in player.currentTracks.groups) {
-                if (g.type == C.TRACK_TYPE_TEXT) {
-                    for (i in 0 until g.length) {
-                        val f = g.getTrackFormat(i)
-                        val lang = formatLanguage(f).ifBlank { "Subtitle" }
-                        val label = if (!f.label.isNullOrBlank() && !f.label.equals(lang, true))
-                            "$lang (${f.label})" else lang
-                        val item = SubtitleItem(label, g, i, g.isTrackSelected(i), "track")
-                        embedded.add(item)
-                        if (g.isTrackSelected(i)) currentSelectedSub = item
-                    }
-                }
-            }
-        } catch (_: Throwable) {}
+        val subs = mutableListOf<SubtitleOption>()
+        val embedded = collectEmbeddedSubtitles()
+        val currentSelected = embedded.firstOrNull { it.selected }
 
         if (pendingSubtitle == null) {
-            pendingSubtitle = currentSelectedSub ?: subs[0]
+            pendingSubtitle = currentSelected ?: SubtitleOption("No Subtitles", true, "none")
         }
 
+        val noneSelected = pendingSubtitle?.action == "none"
+        val noneOption = SubtitleOption("No Subtitles", noneSelected, "none")
+        subs.add(noneOption)
+
         for (e in embedded) {
-            val isSel = pendingSubtitle?.group?.mediaTrackGroup == e.group?.mediaTrackGroup &&
-                pendingSubtitle?.trackIndex == e.trackIndex
-            val tv = TextView(this).apply {
+            val isSel = pendingSubtitle?.mpIndex != null && pendingSubtitle?.mpIndex == e.mpIndex ||
+                pendingSubtitle?.exoGroup != null && pendingSubtitle?.exoGroup == e.exoGroup &&
+                pendingSubtitle?.exoTrackIndex == e.exoTrackIndex
+            subs.add(e.copy(selected = isSel))
+        }
+
+        // Render "No Subtitles" first
+        subtitlesListLayout.addView(TextView(this).apply {
+            val isSel = pendingSubtitle?.action == "none"
+            text = (if (isSel) "✓   " else "      ") + "No Subtitles"
+            setTextColor(if (isSel) Color.WHITE else Color.parseColor("#CCCCCC"))
+            textSize = 16f
+            setTypeface(null, if (isSel) Typeface.BOLD else Typeface.NORMAL)
+            setPadding(dp(4), dp(12), dp(4), dp(12))
+            setOnClickListener {
+                pendingSubtitle = noneOption
+                refreshSourcesPanel()
+            }
+        })
+
+        // Embedded tracks
+        for (e in embedded) {
+            val isSel = pendingSubtitle?.mpIndex == e.mpIndex && e.mpIndex != null ||
+                pendingSubtitle?.exoGroup == e.exoGroup && e.exoGroup != null &&
+                pendingSubtitle?.exoTrackIndex == e.exoTrackIndex
+            subtitlesListLayout.addView(TextView(this).apply {
                 text = (if (isSel) "✓   " else "      ") + e.label
                 setTextColor(if (isSel) Color.WHITE else Color.parseColor("#CCCCCC"))
                 textSize = 16f
                 setTypeface(null, if (isSel) Typeface.BOLD else Typeface.NORMAL)
                 setPadding(dp(4), dp(12), dp(4), dp(12))
                 setOnClickListener {
-                    pendingSubtitle = e
+                    pendingSubtitle = e.copy(selected = true, action = "track")
                     refreshSourcesPanel()
                 }
-            }
-            subtitlesListLayout.addView(tv)
+            })
         }
 
-        // Placeholders like screenshot
+        // Placeholders like CloudStream
         val placeholders = listOf(
-            SubtitleItem("Load from file", null, -1, false, "load_file"),
-            SubtitleItem("Load from Internet", null, -1, false, "load_internet"),
-            SubtitleItem("Load first available", null, -1, false, "first_available")
+            "Load from file" to "load_file",
+            "Load from Internet" to "load_internet",
+            "Load first available" to "first_available"
         )
-        for (p in placeholders) {
-            val tv = TextView(this).apply {
-                text = "+   ${p.label}"
+        for ((label, action) in placeholders) {
+            subtitlesListLayout.addView(TextView(this).apply {
+                text = "+   $label"
                 setTextColor(Color.parseColor("#AAAAAA"))
                 textSize = 16f
                 setPadding(dp(4), dp(12), dp(4), dp(12))
                 setOnClickListener {
-                    when (p.action) {
-                        "first_available" -> {
-                            val first = findFirstSubtitle()
-                            if (first != null) {
-                                pendingSubtitle = first
-                                refreshSourcesPanel()
-                                Toast.makeText(this@PlayerActivity, "First subtitle selected", Toast.LENGTH_SHORT).show()
-                            } else {
-                                Toast.makeText(this@PlayerActivity, "কোনো সাবটাইটেল নেই", Toast.LENGTH_SHORT).show()
-                            }
+                    if (action == "first_available") {
+                        val first = findFirstAvailableSubtitle()
+                        if (first != null) {
+                            pendingSubtitle = first
+                            refreshSourcesPanel()
+                        } else {
+                            Toast.makeText(this@PlayerActivity, "কোনো সাবটাইটেল নেই", Toast.LENGTH_SHORT).show()
                         }
-                        else -> Toast.makeText(this@PlayerActivity, "${p.label} এখনো সাপোর্টেড নয়", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this@PlayerActivity, "$label এখনো সাপোর্টেড নয়", Toast.LENGTH_SHORT).show()
                     }
                 }
-            }
-            subtitlesListLayout.addView(tv)
+            })
         }
     }
 
-    private fun hasSelectedTextTrack(): Boolean {
+    private fun collectEmbeddedSubtitles(): List<SubtitleOption> {
+        val list = mutableListOf<SubtitleOption>()
+        if (activeEngine == "mp") {
+            val mp = mediaPlayer ?: return list
+            try {
+                for ((idx, ti) in mp.trackInfo.withIndex()) {
+                    if (isTextTrack(ti)) {
+                        val lang = formatLanguageRaw(ti.language ?: "")
+                        val mime = try { ti.format?.getString(MediaFormat.KEY_MIME) ?: "" } catch (_: Throwable) { "" }
+                        val label = lang.ifBlank { "Subtitle" }
+                        list.add(
+                            SubtitleOption(
+                                label = label,
+                                selected = false,
+                                action = "track",
+                                mpIndex = idx
+                            )
+                        )
+                    }
+                }
+            } catch (_: Throwable) {}
+        } else if (activeEngine == "exo") {
+            val p = player ?: return list
+            try {
+                for (g in p.currentTracks.groups) {
+                    if (g.type == C.TRACK_TYPE_TEXT) {
+                        for (i in 0 until g.length) {
+                            val f = g.getTrackFormat(i)
+                            val lang = formatLanguage(f).ifBlank { "Subtitle" }
+                            list.add(
+                                SubtitleOption(
+                                    label = lang,
+                                    selected = g.isTrackSelected(i),
+                                    action = "track",
+                                    exoGroup = g,
+                                    exoTrackIndex = i
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+        return list
+    }
+
+    private fun isTextTrack(ti: MediaPlayer.TrackInfo): Boolean {
         return try {
-            player.currentTracks.groups.any { g ->
-                g.type == C.TRACK_TYPE_TEXT && (0 until g.length).any { g.isTrackSelected(it) }
-            }
+            ti.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT ||
+                ti.trackType == 4 // MEDIA_TRACK_TYPE_SUBTITLE
         } catch (_: Throwable) { false }
     }
 
@@ -1011,7 +1369,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun buildAudioPanel() {
         audioPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#F2050505"))
+            setBackgroundColor(Color.parseColor("#F7050505"))
             visibility = View.GONE
             setPadding(dp(20), dp(16), dp(20), dp(16))
         }
@@ -1023,7 +1381,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         header.addView(TextView(this).apply {
             text = "←"
-            textSize = 28f
+            textSize = 26f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
             setPadding(0, 0, dp(20), 0)
@@ -1051,7 +1409,7 @@ class PlayerActivity : AppCompatActivity() {
         audioCancelBtn = TextView(this).apply {
             text = "Cancel"
             setTextColor(Color.WHITE)
-            textSize = 16f
+            textSize = 15f
             setTypeface(null, Typeface.BOLD)
             setPadding(dp(24), dp(12), dp(24), dp(12))
             background = GradientDrawable().apply {
@@ -1065,9 +1423,9 @@ class PlayerActivity : AppCompatActivity() {
         audioApplyBtn = TextView(this).apply {
             text = "Apply"
             setTextColor(Color.BLACK)
-            textSize = 16f
+            textSize = 15f
             setTypeface(null, Typeface.BOLD)
-            setPadding(dp(26), dp(12), dp(26), dp(12))
+            setPadding(dp(24), dp(12), dp(24), dp(12))
             background = GradientDrawable().apply {
                 setColor(Color.WHITE)
                 cornerRadius = dp(6).toFloat()
@@ -1088,8 +1446,8 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun openAudioPanel() {
         uiHandler.removeCallbacks(hideControlsRunnable)
-        collectAudioTracks()
-        pendingAudioIndex = audioItems.indexOfFirst { it.selected }.let { if (it < 0) 0 else it }
+        collectCurrentAudioTracks()
+        pendingAudioIndex = audioOptions.indexOfFirst { it.selected }.let { if (it < 0) 0 else it }
         refreshAudioPanel()
         audioPanel.visibility = View.VISIBLE
         audioPanel.bringToFront()
@@ -1109,34 +1467,66 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun collectAudioTracks() {
-        val list = mutableListOf<AudioTrackItem>()
+    private fun collectCurrentAudioTracks() {
+        if (activeEngine == "mp") {
+            collectMpAudioTracks()
+        } else if (activeEngine == "exo") {
+            collectExoAudioTracks()
+        } else {
+            audioOptions = emptyList()
+        }
+    }
+
+    private fun collectMpAudioTracks() {
+        val mp = mediaPlayer ?: run { audioOptions = emptyList(); return }
+        val list = mutableListOf<AudioOption>()
         try {
-            var gi = 0
-            for (g in player.currentTracks.groups) {
-                if (g.type == C.TRACK_TYPE_AUDIO) {
-                    for (ti in 0 until g.length) {
-                        val f = g.getTrackFormat(ti)
-                        list.add(
-                            AudioTrackItem(
-                                groupIndex = gi,
-                                trackIndex = ti,
-                                group = g,
-                                label = audioLabel(f),
-                                selected = g.isTrackSelected(ti)
-                            )
+            for ((idx, ti) in mp.trackInfo.withIndex()) {
+                if (ti.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) {
+                    val langRaw = ti.language ?: ""
+                    val mime = try { ti.format?.getString(MediaFormat.KEY_MIME) ?: "" } catch (_: Throwable) { "" }
+                    val channels = try { ti.format?.getInteger(MediaFormat.KEY_CHANNEL_COUNT) ?: 0 } catch (_: Throwable) { 0 }
+                    val label = buildAudioLabel(langRaw, channels, mime)
+                    list.add(
+                        AudioOption(
+                            label = label,
+                            selected = list.isEmpty(),
+                            mpIndex = idx
                         )
-                    }
-                    gi++
+                    )
                 }
             }
         } catch (_: Throwable) {}
-        audioItems = list
+        audioOptions = list
+    }
+
+    private fun collectExoAudioTracks() {
+        val p = player ?: run { audioOptions = emptyList(); return }
+        val list = mutableListOf<AudioOption>()
+        try {
+            for (g in p.currentTracks.groups) {
+                if (g.type == C.TRACK_TYPE_AUDIO) {
+                    for (i in 0 until g.length) {
+                        val f = g.getTrackFormat(i)
+                        val label = buildAudioLabel(f.language ?: "", f.channelCount, f.sampleMimeType ?: "")
+                        list.add(
+                            AudioOption(
+                                label = label,
+                                selected = g.isTrackSelected(i),
+                                exoGroup = g,
+                                exoTrackIndex = i
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+        audioOptions = list
     }
 
     private fun refreshAudioPanel() {
         audioListLayout.removeAllViews()
-        if (audioItems.isEmpty()) {
+        if (audioOptions.isEmpty()) {
             audioListLayout.addView(TextView(this).apply {
                 text = "Audio track লোড হচ্ছে..."
                 setTextColor(Color.parseColor("#AAAAAA"))
@@ -1145,11 +1535,11 @@ class PlayerActivity : AppCompatActivity() {
             })
             return
         }
-        if (pendingAudioIndex !in audioItems.indices) pendingAudioIndex = 0
+        if (pendingAudioIndex !in audioOptions.indices) pendingAudioIndex = 0
 
-        for ((idx, item) in audioItems.withIndex()) {
+        for ((idx, item) in audioOptions.withIndex()) {
             val isSel = idx == pendingAudioIndex
-            val tv = TextView(this).apply {
+            audioListLayout.addView(TextView(this).apply {
                 text = (if (isSel) "✓   " else "      ") + item.label
                 setTextColor(if (isSel) Color.WHITE else Color.parseColor("#AAAAAA"))
                 textSize = 17f
@@ -1159,31 +1549,83 @@ class PlayerActivity : AppCompatActivity() {
                     pendingAudioIndex = idx
                     refreshAudioPanel()
                 }
-            }
-            audioListLayout.addView(tv)
+            })
         }
     }
 
     private fun applyAudioSelection() {
-        try {
-            if (pendingAudioIndex in audioItems.indices) {
-                val item = audioItems[pendingAudioIndex]
-                val builder = player.trackSelectionParameters.buildUpon()
-                builder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
-                builder.addOverride(TrackSelectionOverride(item.group.mediaTrackGroup, item.trackIndex))
-                player.trackSelectionParameters = builder.build()
-                player.volume = 1f
-                Toast.makeText(this, "Audio: ${item.label}", Toast.LENGTH_SHORT).show()
+        if (pendingAudioIndex !in audioOptions.indices) {
+            closeAudioPanel()
+            return
+        }
+        val opt = audioOptions[pendingAudioIndex]
+
+        if (activeEngine == "mp") {
+            val mp = mediaPlayer
+            if (mp != null && opt.mpIndex != null) {
+                val wasPlaying = try { mp.isPlaying } catch (_: Throwable) { true }
+                try {
+                    if (wasPlaying) mp.pause()
+                } catch (_: Throwable) {}
+                val ok = selectMpTrack(opt.mpIndex)
+                try {
+                    mp.setVolume(1f, 1f)
+                    if (wasPlaying) mp.start()
+                } catch (_: Throwable) {}
+                Toast.makeText(
+                    this,
+                    if (ok) "Audio: ${opt.label}" else "Audio track switch ব্যর্থ — 기본 ট্র্যাক চলছে",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
-        } catch (_: Throwable) {}
-        audioAutoFixed = true
+        } else if (activeEngine == "exo") {
+            val p = player
+            if (p != null && opt.exoGroup != null && opt.exoTrackIndex != null) {
+                try {
+                    val builder = p.trackSelectionParameters.buildUpon()
+                    builder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                    builder.addOverride(TrackSelectionOverride(opt.exoGroup.mediaTrackGroup, opt.exoTrackIndex))
+                    p.trackSelectionParameters = builder.build()
+                    p.volume = 1f
+                    Toast.makeText(this, "Audio: ${opt.label}", Toast.LENGTH_SHORT).show()
+                } catch (_: Throwable) {}
+            }
+        }
+
         closeAudioPanel()
     }
 
-    private fun audioLabel(f: Format): String {
-        val lang = formatLanguage(f)
-        val ch = formatChannels(f.channelCount)
-        val codec = formatCodec(f.sampleMimeType)
+    private fun selectMpTrack(index: Int): Boolean {
+        val mp = mediaPlayer ?: return false
+        return try {
+            val m = MediaPlayer::class.java.getDeclaredMethod("selectTrack", Int::class.javaPrimitiveType)
+            m.isAccessible = true
+            m.invoke(mp, index)
+            true
+        } catch (_: Throwable) {
+            try {
+                val m = mp.javaClass.getMethod("selectTrack", Int::class.javaPrimitiveType)
+                m.isAccessible = true
+                m.invoke(mp, index)
+                true
+            } catch (_: Throwable) { false }
+        }
+    }
+
+    private fun deselectMpTrack(index: Int): Boolean {
+        val mp = mediaPlayer ?: return false
+        return try {
+            val m = MediaPlayer::class.java.getDeclaredMethod("deselectTrack", Int::class.javaPrimitiveType)
+            m.isAccessible = true
+            m.invoke(mp, index)
+            true
+        } catch (_: Throwable) { false }
+    }
+
+    private fun buildAudioLabel(langRaw: String, channels: Int, mime: String): String {
+        val lang = formatLanguageRaw(langRaw)
+        val ch = formatChannels(channels)
+        val codec = formatCodec(mime)
         val parts = mutableListOf<String>()
         if (lang.isNotBlank()) parts.add(lang)
         if (ch.isNotBlank()) parts.add(ch)
@@ -1191,9 +1633,9 @@ class PlayerActivity : AppCompatActivity() {
         return parts.joinToString(" • ").ifBlank { "Audio" }
     }
 
-    private fun formatLanguage(f: Format): String {
-        val raw = (f.language ?: "").lowercase()
-        val mapped = when (raw) {
+    private fun formatLanguageRaw(rawLang: String): String {
+        val raw = rawLang.lowercase()
+        return when (raw) {
             "hi", "hin" -> "Hindi"
             "kn", "kan" -> "Kannada"
             "en", "eng" -> "English"
@@ -1213,12 +1655,8 @@ class PlayerActivity : AppCompatActivity() {
             "zh", "zho", "chi" -> "Chinese"
             "ru", "rus" -> "Russian"
             "ar", "ara" -> "Arabic"
-            else -> ""
+            else -> if (raw.isNotBlank()) raw.uppercase() else ""
         }
-        if (mapped.isNotBlank()) return mapped
-        if (!f.label.isNullOrBlank()) return f.label!!
-        if (raw.isNotBlank()) return raw.uppercase()
-        return "Undefined"
     }
 
     private fun formatChannels(count: Int): String = when (count) {
@@ -1229,11 +1667,11 @@ class PlayerActivity : AppCompatActivity() {
         else -> if (count > 0) "${count}ch" else ""
     }
 
-    private fun formatCodec(mime: String?): String {
-        val m = (mime ?: "").lowercase()
+    private fun formatCodec(mimeRaw: String): String {
+        val m = mimeRaw.lowercase()
         return when {
-            m.contains("eac3") -> "E-AC3"
-            m.contains("ac3") -> "AC3"
+            m.contains("eac3") || m.contains("eac-3") -> "E-AC3"
+            m.contains("ac3") || m.contains("ac-3") -> "AC3"
             m.contains("mp4a") || m.contains("aac") -> "AAC"
             m.contains("opus") -> "OPUS"
             m.contains("vorbis") -> "VORBIS"
@@ -1246,206 +1684,179 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    // ---------------- Player logic ----------------
+    private fun formatLanguage(f: Format): String {
+        val mapped = formatLanguageRaw(f.language ?: "")
+        if (mapped.isNotBlank()) return mapped
+        if (!f.label.isNullOrBlank()) return f.label!!
+        return "Undefined"
+    }
+
+    // ---------------- Engine Controls ----------------
 
     private fun cycleResizeMode() {
-        val modes = listOf(
-            AspectRatioFrameLayout.RESIZE_MODE_FIT to "Fit",
-            AspectRatioFrameLayout.RESIZE_MODE_FILL to "Fill",
-            AspectRatioFrameLayout.RESIZE_MODE_ZOOM to "Zoom"
-        )
-        val cur = playerView.resizeMode
-        val nextIdx = (modes.indexOfFirst { it.first == cur } + 1) % modes.size
-        val (mode, label) = modes[nextIdx]
-        playerView.resizeMode = mode
+        resizeModeIndex = (resizeModeIndex + 1) % 3
+        val label = when (resizeModeIndex) {
+            0 -> "Fit"
+            1 -> "Fill"
+            else -> "Zoom"
+        }
+        if (activeEngine == "exo") {
+            val mode = when (resizeModeIndex) {
+                0 -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                1 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                else -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            }
+            playerView.resizeMode = mode
+        } else if (activeEngine == "mp") {
+            applyTextureTransform()
+        }
         Toast.makeText(this, "Resize: $label", Toast.LENGTH_SHORT).show()
+        scheduleHideControls()
     }
 
     private fun togglePlayPause() {
-        if (player.isPlaying) {
-            player.pause()
-            playPauseBtn.text = "▶"
-        } else {
-            player.play()
-            playPauseBtn.text = "❚❚"
+        if (activeEngine == "mp") {
+            val mp = mediaPlayer ?: return
+            try {
+                if (mp.isPlaying) {
+                    mp.pause()
+                    playPauseBtn.setPlaying(false)
+                } else {
+                    mp.start()
+                    mp.setVolume(1f, 1f)
+                    playPauseBtn.setPlaying(true)
+                }
+            } catch (_: Throwable) {}
+        } else if (activeEngine == "exo") {
+            val p = player ?: return
+            try {
+                if (p.isPlaying) {
+                    p.pause()
+                } else {
+                    p.play()
+                    p.volume = 1f
+                }
+            } catch (_: Throwable) {}
         }
         scheduleHideControls()
     }
 
     private fun seekBy(deltaMs: Long) {
-        try {
-            val dur = player.duration
-            val cur = player.currentPosition.coerceAtLeast(0L)
-            var target = cur + deltaMs
-            if (target < 0) target = 0
-            if (dur > 0 && dur != C.TIME_UNSET && target > dur) target = dur
+        val current = currentPositionMs()
+        val target = (current + deltaMs).coerceAtLeast(0L)
+        seekTo(target)
+        scheduleHideControls()
+    }
 
-            val seekable = player.isCurrentMediaItemSeekable
-            if (!seekable) {
-                Toast.makeText(this, "এই সোর্সে Skip সাপোর্ট নেই", Toast.LENGTH_SHORT).show()
-                return
-            }
+    private fun currentPositionMs(): Long {
+        return when (activeEngine) {
+            "mp" -> try { mediaPlayer?.currentPosition?.toLong() ?: 0L } catch (_: Throwable) { 0L }
+            "exo" -> try { player?.currentPosition ?: 0L } catch (_: Throwable) { 0L }
+            else -> 0L
+        }
+    }
 
-            player.seekTo(target)
-            posText.text = formatTime(target)
-            if (dur > 0 && dur != C.TIME_UNSET) {
-                seekBar.progress = ((target * 1000L) / dur).toInt().coerceIn(0, 1000)
+    private fun seekTo(targetMs: Long) {
+        if (activeEngine == "mp") {
+            val mp = mediaPlayer ?: return
+            try {
+                val dur = mp.duration
+                val t = if (dur > 0) targetMs.coerceIn(0L, dur.toLong()) else targetMs.coerceAtLeast(0L)
+                mp.seekTo(t.toInt(), MediaPlayer.SEEK_CLOSEST)
+                posText.text = formatTime(t)
+                if (durationMs > 0) {
+                    seekBar.progress = ((t * 1000L) / durationMs).toInt().coerceIn(0, 1000)
+                }
+            } catch (_: Throwable) {}
+        } else if (activeEngine == "exo") {
+            val p = player ?: return
+            try {
+                val dur = p.duration
+                val t = if (dur > 0 && dur != C.TIME_UNSET) targetMs.coerceIn(0L, dur) else targetMs.coerceAtLeast(0L)
+                p.seekTo(t)
+                posText.text = formatTime(t)
+                if (durationMs > 0) {
+                    seekBar.progress = ((t * 1000L) / durationMs).toInt().coerceIn(0, 1000)
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun updateProgressUI() {
+        if (activeEngine == "none") return
+
+        var pos = 0L
+        var dur = durationMs
+
+        if (activeEngine == "mp") {
+            val mp = mediaPlayer ?: return
+            try {
+                pos = mp.currentPosition.toLong().coerceAtLeast(0L)
+                val d = mp.duration.toLong()
+                if (d > 0) dur = d
+            } catch (_: Throwable) {}
+        } else if (activeEngine == "exo") {
+            val p = player ?: return
+            try {
+                pos = p.currentPosition.coerceAtLeast(0L)
+                val d = p.duration
+                if (d > 0 && d != C.TIME_UNSET) dur = d
+            } catch (_: Throwable) {}
+        }
+
+        if (dur > 0) durationMs = dur
+
+        if (!isUserSeeking) {
+            posText.text = formatTime(pos)
+            durText.text = formatTime(dur)
+            if (dur > 0) {
+                val prog = ((pos * 1000L) / dur).toInt().coerceIn(0, 1000)
+                seekBar.progress = prog
             }
-            if (!player.isPlaying) player.play()
-            scheduleHideControls()
-        } catch (_: Throwable) {}
+        }
+    }
+
+    private fun setBuffering(buffering: Boolean) {
+        isBuffering = buffering
+        runOnUiThread {
+            centerSpinner.visibility = if (buffering) View.VISIBLE else View.GONE
+            playPauseBtn.visibility = if (buffering) View.GONE else View.VISIBLE
+        }
     }
 
     private fun setControlsVisible(visible: Boolean) {
         controlsVisible = visible
         if (sourcesPanel.visibility == View.VISIBLE || audioPanel.visibility == View.VISIBLE) return
-        controlsOverlay.visibility = if (visible) View.VISIBLE else View.GONE
+        controlsRoot.visibility = if (visible) View.VISIBLE else View.GONE
         if (visible) scheduleHideControls() else uiHandler.removeCallbacks(hideControlsRunnable)
     }
 
     private fun scheduleHideControls() {
         uiHandler.removeCallbacks(hideControlsRunnable)
-        if (player.isPlaying && !controlsLocked &&
+        if (isPlayingNow() && !controlsLocked &&
             sourcesPanel.visibility != View.VISIBLE && audioPanel.visibility != View.VISIBLE
         ) {
             uiHandler.postDelayed(hideControlsRunnable, 3500L)
         }
     }
 
-    private fun setupPlayerListener() {
-        player.addListener(object : Player.Listener {
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                when (playbackState) {
-                    Player.STATE_BUFFERING -> {
-                        centerSpinner.visibility = View.VISIBLE
-                        playPauseBtn.visibility = View.GONE
-                    }
-                    Player.STATE_READY -> {
-                        centerSpinner.visibility = View.GONE
-                        playPauseBtn.visibility = View.VISIBLE
-                        val dur = player.duration
-                        val live = try { player.isCurrentMediaItemLive } catch (_: Throwable) { false }
-                        val valid = live || dur == C.TIME_UNSET || dur > 5000L
-                        if (!valid) {
-                            rejectCurrentCandidate("১ সেকেন্ডের অ্যাড/প্রিভিউ বাদ")
-                        } else {
-                            acceptPlayback()
-                        }
-                    }
-                    Player.STATE_ENDED -> {
-                        playPauseBtn.text = "▶"
-                    }
-                    else -> {}
+    private fun acceptPlayback() {
+        runOnUiThread {
+            resolvingActive = false
+            resolvingOverlay.visibility = View.GONE
+            webView.visibility = View.GONE
+            controlsRoot.visibility = View.VISIBLE
+            playPauseBtn.setPlaying(true)
+            playPauseBtn.visibility = View.VISIBLE
+            if (!controlsLocked) setControlsVisible(true)
+
+            // Media volume check
+            try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                if (am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
+                    Toast.makeText(this, "Media volume 0 — ভলিউম বাড়ান", Toast.LENGTH_LONG).show()
                 }
-            }
-
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                playPauseBtn.text = if (isPlaying) "❚❚" else "▶"
-                if (isPlaying) scheduleHideControls()
-                else {
-                    uiHandler.removeCallbacks(hideControlsRunnable)
-                    if (!controlsLocked) setControlsVisible(true)
-                }
-            }
-
-            override fun onTracksChanged(tracks: Tracks) {
-                if (sourcesPanel.visibility == View.VISIBLE) refreshSourcesPanel()
-                if (audioPanel.visibility == View.VISIBLE) {
-                    collectAudioTracks()
-                    refreshAudioPanel()
-                }
-                if (!audioAutoFixed) {
-                    ensureSupportedAudioTrack()
-                }
-            }
-
-            override fun onPlayerError(error: PlaybackException) {
-                val codeName = error.errorCodeName
-                val cause = error.cause?.message ?: error.message
-                if (codeName == "ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED" && !triedHlsRetry) {
-                    triedHlsRetry = true
-                    val src = sources.getOrNull(currentSourceIndex)
-                    if (src != null) {
-                        playDirectWithExo(currentCandidateUrl, "m3u8", src.headers)
-                        return
-                    }
-                }
-                rejectCurrentCandidate("Play failed: $codeName - $cause")
-            }
-        })
-    }
-
-    private fun ensureSupportedAudioTrack() {
-        try {
-            val audioGroups = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
-            if (audioGroups.isEmpty()) return
-
-            var selectedMime: String? = null
-            for (g in audioGroups) {
-                for (i in 0 until g.length) {
-                    if (g.isTrackSelected(i)) {
-                        selectedMime = g.getTrackFormat(i).sampleMimeType
-                    }
-                }
-            }
-            if (selectedMime == null) return
-
-            if (!hasDecoderFor(selectedMime)) {
-                for (g in audioGroups) {
-                    for (i in 0 until g.length) {
-                        val mime = g.getTrackFormat(i).sampleMimeType ?: continue
-                        if (hasDecoderFor(mime)) {
-                            val builder = player.trackSelectionParameters.buildUpon()
-                            builder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
-                            builder.addOverride(TrackSelectionOverride(g.mediaTrackGroup, i))
-                            player.trackSelectionParameters = builder.build()
-                            audioAutoFixed = true
-                            Toast.makeText(
-                                this,
-                                "ডিভাইসে $selectedMime সাপোর্ট নেই — অন্য অডিও ট্র্যাক চালু হলো",
-                                Toast.LENGTH_LONG
-                            ).show()
-                            return
-                        }
-                    }
-                }
-                audioAutoFixed = true
-                Toast.makeText(
-                    this,
-                    "ডিভাইসে $selectedMime অডিও ডিকোডার নেই — Audio tracks থেকে অন্য ট্র্যাক বেছে নিন",
-                    Toast.LENGTH_LONG
-                ).show()
-            } else {
-                audioAutoFixed = true
-            }
-        } catch (_: Throwable) {}
-    }
-
-    private fun hasDecoderFor(mime: String): Boolean {
-        return try {
-            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-            for (info in list.codecInfos) {
-                if (!info.isEncoder && info.supportedTypes.any { it.equals(mime, true) }) return true
-            }
-            false
-        } catch (_: Throwable) {
-            true
-        }
-    }
-
-    private fun updateSeekUI() {
-        if (!::player.isInitialized) return
-        val pos = player.currentPosition.coerceAtLeast(0L)
-        val dur = player.duration
-        if (!isUserSeeking) {
-            posText.text = formatTime(pos)
-            if (dur > 0 && dur != C.TIME_UNSET) {
-                durText.text = formatTime(dur)
-                val prog = ((pos * 1000L) / dur).toInt().coerceIn(0, 1000)
-                seekBar.progress = prog
-            } else {
-                durText.text = "00:00"
-            }
+            } catch (_: Throwable) {}
         }
     }
 
@@ -1453,25 +1864,28 @@ class PlayerActivity : AppCompatActivity() {
         if (index !in sources.indices) return
         currentSourceIndex = index
         pendingSourceIndex = index
-        audioAutoFixed = false
-        autoTriedSeekSource = false
         pendingSubtitle = null
 
         val src = sources[index]
-
         resolveJob?.cancel()
         resolvedFlag.set(false)
-        triedHlsRetry = false
         currentPageUrl = src.url
 
+        stopEngines()
+
         runOnUiThread {
-            centerSpinner.visibility = View.VISIBLE
-            playPauseBtn.visibility = View.GONE
             resolvingOverlay.visibility = View.VISIBLE
             resolvingOverlay.bringToFront()
             resolvingText.text = "লিংক যাচাই হচ্ছে...\n${src.name}"
-            setControlsVisible(true)
-            titleText.text = if (movieTitle.isNotBlank()) "${src.name}\n$movieTitle" else src.name
+            controlsRoot.visibility = View.GONE
+            unlockOverlayBtn.visibility = View.GONE
+            playPauseBtn.setPlaying(false)
+            titleMain.text = movieTitle.ifBlank { src.name }
+            titleSub.text = src.name
+            durationMs = 0L
+            posText.text = "00:00"
+            durText.text = "00:00"
+            seekBar.progress = 0
         }
 
         resolveJob = lifecycleScope.launch {
@@ -1482,8 +1896,7 @@ class PlayerActivity : AppCompatActivity() {
             if (probed.valid) {
                 currentCandidateUrl = probed.finalUrl
                 src.typeHint = probed.typeHint
-                src.supportsRange = probed.supportsRange
-                playDirectWithExo(probed.finalUrl, probed.typeHint, src.headers)
+                startPlaybackBestEngine(probed.finalUrl, probed.typeHint, src.headers)
             } else {
                 val pageUrl = probed.finalUrl.ifBlank { src.url }
                 currentPageUrl = pageUrl
@@ -1493,6 +1906,17 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
     }
+
+    private fun startPlaybackBestEngine(url: String, typeHint: String, headers: Map<String, String>) {
+        // DASH always ExoPlayer. HLS -> ExoPlayer. Direct MKV/MP4 -> MediaPlayer first (for E-AC3/DTS sound & seek)
+        if (typeHint == "dash" || typeHint == "m3u8") {
+            startExoPlayback(url, typeHint, headers)
+        } else {
+            startMediaPlayer(url, headers)
+        }
+    }
+
+    // ---------------- Probing / WebView resolving ----------------
 
     private fun validateCandidate(url: String, baseHeaders: Map<String, String>): ProbeResult {
         if (ignoredUrls.contains(url)) return ProbeResult(false, url, "", "ignored")
@@ -1521,24 +1945,11 @@ class PlayerActivity : AppCompatActivity() {
             App.httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 val code = resp.code
                 if (code != 200 && code != 206) {
-                    return ProbeResult(false, url, "", "HTTP $code", false)
+                    return ProbeResult(false, url, "", "HTTP $code")
                 }
 
                 val finalUrl = resp.request.url.toString()
                 val ct = (resp.header("Content-Type") ?: "").lowercase()
-                val contentRange = resp.header("Content-Range")
-                val acceptRanges = resp.header("Accept-Ranges")?.contains("bytes", true) == true
-                val contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
-
-                var totalSize = contentLength
-                if (!contentRange.isNullOrBlank()) {
-                    val slash = contentRange.lastIndexOf('/')
-                    if (slash >= 0) {
-                        totalSize = contentRange.substring(slash + 1).trim().toLongOrNull() ?: totalSize
-                    }
-                }
-
-                val supportsRange = code == 206 || acceptRanges
 
                 val bytes = readMaxBytes(resp.body?.byteStream(), 65536)
                 val text = String(bytes, Charsets.UTF_8)
@@ -1546,54 +1957,46 @@ class PlayerActivity : AppCompatActivity() {
 
                 if (trimmed.startsWith("<") && !trimmed.startsWith("<MPD")) {
                     if (trimmed.contains("<MPD", true) || ct.contains("dash+xml")) {
-                        return ProbeResult(true, finalUrl, "dash", "DASH ok", supportsRange)
+                        return ProbeResult(true, finalUrl, "dash", "DASH ok")
                     }
                     val links = extractUrlsFromHtml(text, finalUrl)
                     val media = links.firstOrNull { isCandidateMediaUrl(it) }
                     if (media != null && media != url) {
                         return validateCandidate(media, headers)
                     }
-                    return ProbeResult(false, finalUrl, "html", "HTML page", supportsRange)
+                    return ProbeResult(false, finalUrl, "html", "HTML page")
                 }
 
                 if (trimmed.startsWith("#EXTM3U") || ct.contains("mpegurl") || finalUrl.lowercase().contains(".m3u8")) {
                     if (!trimmed.startsWith("#EXTM3U") && !ct.contains("mpegurl")) {
-                        return ProbeResult(false, finalUrl, "m3u8", "not playlist", supportsRange)
+                        return ProbeResult(false, finalUrl, "m3u8", "not playlist")
                     }
                     if (!isPlaylistUsable(text)) {
-                        return ProbeResult(false, finalUrl, "m3u8", "short playlist", supportsRange)
+                        return ProbeResult(false, finalUrl, "m3u8", "short playlist")
                     }
-                    return ProbeResult(true, finalUrl, "m3u8", "HLS ok", true)
+                    return ProbeResult(true, finalUrl, "m3u8", "HLS ok")
                 }
 
                 if (trimmed.contains("<MPD", true) || ct.contains("dash+xml")) {
-                    return ProbeResult(true, finalUrl, "dash", "DASH ok", true)
+                    return ProbeResult(true, finalUrl, "dash", "DASH ok")
                 }
 
                 val magicType = detectMagicType(bytes)
                 if (magicType != null) {
-                    if (totalSize in 1..1_000_000L && magicType == "video") {
-                        ignoredUrls.add(url)
-                        return ProbeResult(false, finalUrl, "video", "small file", supportsRange)
-                    }
-                    return ProbeResult(true, finalUrl, magicType, "magic $magicType", supportsRange)
+                    return ProbeResult(true, finalUrl, magicType, "magic $magicType")
                 }
 
                 val looksVideo = ct.contains("video/") || ct.contains("matroska") ||
                     ct.contains("octet-stream") || isVideoExt(finalUrl) || isVideoExt(url)
 
                 if (looksVideo) {
-                    if (totalSize in 1..1_000_000L) {
-                        ignoredUrls.add(url)
-                        return ProbeResult(false, finalUrl, "video", "small file", supportsRange)
-                    }
-                    return ProbeResult(true, finalUrl, "video", "video ok", supportsRange)
+                    return ProbeResult(true, finalUrl, "video", "video ok")
                 }
 
-                ProbeResult(false, finalUrl, "", "not media (ct=$ct)", supportsRange)
+                ProbeResult(false, finalUrl, "", "not media (ct=$ct)")
             }
         } catch (t: Throwable) {
-            ProbeResult(false, url, "", "probe err: ${t.message}", false)
+            ProbeResult(false, url, "", "probe err: ${t.message}")
         }
     }
 
@@ -1714,9 +2117,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun getCookieSafe(url: String): String? {
         return try {
             CookieManager.getInstance().getCookie(url)
-        } catch (_: Throwable) {
-            null
-        }
+        } catch (_: Throwable) { null }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -1734,7 +2135,6 @@ class PlayerActivity : AppCompatActivity() {
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
-
         webView.webChromeClient = WebChromeClient()
 
         webView.setDownloadListener { url, userAgent, _, mimetype, _ ->
@@ -1744,9 +2144,7 @@ class PlayerActivity : AppCompatActivity() {
                 if (!userAgent.isNullOrBlank()) hdrs["User-Agent"] = userAgent
                 lifecycleScope.launch {
                     val check = withContext(Dispatchers.IO) { validateCandidate(url, hdrs) }
-                    if (check.valid) {
-                        onMediaFound(check.finalUrl, check.typeHint, hdrs)
-                    }
+                    if (check.valid) onMediaFound(check.finalUrl, check.typeHint, hdrs)
                 }
             }
         }
@@ -1756,20 +2154,13 @@ class PlayerActivity : AppCompatActivity() {
                 val u = request?.url?.toString()
                 if (!u.isNullOrBlank() && isCandidateMediaUrl(u)) {
                     val hdrs = HashMap<String, String>()
-                    try {
-                        request.requestHeaders?.forEach { (k, v) -> hdrs[k] = v }
-                    } catch (_: Throwable) {}
-
+                    try { request.requestHeaders?.forEach { (k, v) -> hdrs[k] = v } } catch (_: Throwable) {}
                     if (inFlightChecks.add(u)) {
                         lifecycleScope.launch {
                             try {
                                 val check = withContext(Dispatchers.IO) { validateCandidate(u, hdrs) }
-                                if (check.valid) {
-                                    onMediaFound(check.finalUrl, check.typeHint, hdrs)
-                                }
-                            } finally {
-                                inFlightChecks.remove(u)
-                            }
+                                if (check.valid) onMediaFound(check.finalUrl, check.typeHint, hdrs)
+                            } finally { inFlightChecks.remove(u) }
                         }
                     }
                 }
@@ -1780,9 +2171,7 @@ class PlayerActivity : AppCompatActivity() {
                 val u = request?.url?.toString() ?: return false
                 if (isCandidateMediaUrl(u)) {
                     val hdrs = HashMap<String, String>()
-                    try {
-                        request.requestHeaders?.forEach { (k, v) -> hdrs[k] = v }
-                    } catch (_: Throwable) {}
+                    try { request.requestHeaders?.forEach { (k, v) -> hdrs[k] = v } } catch (_: Throwable) {}
                     lifecycleScope.launch {
                         val check = withContext(Dispatchers.IO) { validateCandidate(u, hdrs) }
                         if (check.valid) onMediaFound(check.finalUrl, check.typeHint, hdrs)
@@ -1797,21 +2186,19 @@ class PlayerActivity : AppCompatActivity() {
                 val page = url ?: return
                 currentPageUrl = page
                 visitedUrls.add(page)
-                updateResolvingStatus("পেজ লোড হয়েছে: ${hostOf(page)} — লিংক/বাটন খোঁজা হচ্ছে...")
-                view?.postDelayed({ autoClickAndExtract(page, 0) }, 1500)
-                view?.postDelayed({ extractFromWebView(page) }, 2500)
-                view?.postDelayed({ autoClickAndExtract(page, 1) }, 4200)
-                view?.postDelayed({ extractFromWebView(page) }, 5500)
-                view?.postDelayed({ autoClickAndExtract(page, 2) }, 8000)
-                view?.postDelayed({ extractFromWebView(page) }, 10500)
+                updateResolvingStatus("পেজ লোড হয়েছে: ${hostOf(page)} — লিংক খোঁজা হচ্ছে...")
+                view?.postDelayed({ autoClickAndExtract(page, 0) }, 1200)
+                view?.postDelayed({ extractFromWebView(page) }, 2200)
+                view?.postDelayed({ autoClickAndExtract(page, 1) }, 4000)
+                view?.postDelayed({ extractFromWebView(page) }, 5200)
+                view?.postDelayed({ autoClickAndExtract(page, 2) }, 7600)
+                view?.postDelayed({ extractFromWebView(page) }, 9800)
             }
         }
     }
 
     private fun updateResolvingStatus(msg: String) {
-        runOnUiThread {
-            resolvingText.text = msg
-        }
+        runOnUiThread { resolvingText.text = msg }
     }
 
     private fun hostOf(url: String): String {
@@ -1821,9 +2208,7 @@ class PlayerActivity : AppCompatActivity() {
             val path = u.path ?: ""
             val p = if (path.length > 20) path.substring(0, 20) + "..." else path
             "$host$p"
-        } catch (_: Throwable) {
-            url.take(40)
-        }
+        } catch (_: Throwable) { url.take(40) }
     }
 
     private fun startWebViewResolve(url: String, headers: Map<String, String>) {
@@ -1833,7 +2218,7 @@ class PlayerActivity : AppCompatActivity() {
             resolvingOverlay.bringToFront()
             resolvingText.text = "ওয়েবপেজ লোড হচ্ছে: ${hostOf(url)}"
             webView.visibility = if (webViewVisible) View.VISIBLE else View.GONE
-            controlsOverlay.visibility = View.GONE
+            controlsRoot.visibility = View.GONE
         }
         val loadHeaders = HashMap<String, String>()
         headers.forEach { (k, v) ->
@@ -1918,7 +2303,6 @@ class PlayerActivity : AppCompatActivity() {
                             return@launch
                         }
                     }
-
                     if (depth < 6 && !resolvedFlag.get()) {
                         val next = urls.firstOrNull {
                             isNextPageUrl(it) && !visitedUrls.contains(it) && it != pageUrl
@@ -1979,8 +2363,8 @@ class PlayerActivity : AppCompatActivity() {
             val r = res?.replace("\"", "") ?: ""
             if (r.startsWith("clicked:")) {
                 updateResolvingStatus("বাটন ক্লিক: ${r.take(35)} — অপেক্ষা...")
-                webView.postDelayed({ extractFromWebView(pageUrl) }, 2200)
-                webView.postDelayed({ autoClickAndExtract(pageUrl, step + 1) }, 4200)
+                webView.postDelayed({ extractFromWebView(pageUrl) }, 2000)
+                webView.postDelayed({ autoClickAndExtract(pageUrl, step + 1) }, 4000)
             } else {
                 extractFromWebView(pageUrl)
             }
@@ -1993,15 +2377,12 @@ class PlayerActivity : AppCompatActivity() {
 
         resolvingActive = false
         currentCandidateUrl = url
-        sources.getOrNull(currentSourceIndex)?.supportsRange = true
         sources.getOrNull(currentSourceIndex)?.typeHint = typeHint
 
         val base = HashMap(sources.getOrNull(currentSourceIndex)?.headers ?: HashMap())
         base.putAll(extraHeaders)
         val cookie = getCookieSafe(url)
-        if (!cookie.isNullOrBlank() && !base.containsKey("Cookie")) {
-            base["Cookie"] = cookie
-        }
+        if (!cookie.isNullOrBlank() && !base.containsKey("Cookie")) base["Cookie"] = cookie
         val pageCookie = getCookieSafe(currentPageUrl)
         if (!pageCookie.isNullOrBlank()) {
             val existing = base["Cookie"]
@@ -2012,103 +2393,10 @@ class PlayerActivity : AppCompatActivity() {
             webView.stopLoading()
             webView.visibility = View.GONE
             resolvingOverlay.visibility = View.GONE
-            controlsOverlay.visibility = View.VISIBLE
+            controlsRoot.visibility = View.VISIBLE
             webViewVisible = false
             webToggleBtn.text = "ওয়েবপেজ দেখুন"
-            playDirectWithExo(url, typeHint, base)
-        }
-    }
-
-    private fun playDirectWithExo(url: String, typeHint: String, headers: Map<String, String>) {
-        val merged = HashMap(sources.getOrNull(currentSourceIndex)?.headers ?: HashMap())
-        merged.putAll(headers)
-        if (!merged.containsKey("Referer")) {
-            merged["Referer"] = currentPageUrl.ifBlank { url }
-        }
-        val cookie = getCookieSafe(url)
-        if (!cookie.isNullOrBlank() && !merged.containsKey("Cookie")) {
-            merged["Cookie"] = cookie
-        }
-
-        runOnUiThread {
-            try {
-                player.stop()
-                player.clearMediaItems()
-            } catch (_: Throwable) {}
-
-            player.volume = 1f
-            val dataSourceFactory = createDataSourceFactory(merged)
-            val itemBuilder = MediaItem.Builder().setUri(url)
-            val lower = url.lowercase()
-            val isHls = typeHint == "m3u8" || lower.contains(".m3u8")
-            val isDash = typeHint == "dash" || lower.contains(".mpd")
-
-            val mediaSource = when {
-                isHls -> {
-                    itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-                    HlsMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
-                }
-                isDash -> {
-                    itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
-                    DashMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
-                }
-                else -> {
-                    ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
-                }
-            }
-
-            player.setMediaSource(mediaSource)
-            player.prepare()
-            player.playWhenReady = true
-            centerSpinner.visibility = View.VISIBLE
-            playPauseBtn.visibility = View.GONE
-            controlsOverlay.visibility = View.VISIBLE
-        }
-    }
-
-    private fun acceptPlayback() {
-        runOnUiThread {
-            player.volume = 1f
-            resolvingActive = false
-            resolvingOverlay.visibility = View.GONE
-            webView.visibility = View.GONE
-            playerView.bringToFront()
-            controlsOverlay.bringToFront()
-            controlsOverlay.visibility = View.VISIBLE
-            playPauseBtn.text = if (player.isPlaying) "❚❚" else "▶"
-            if (!controlsLocked) setControlsVisible(true)
-
-            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            if (am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
-                Toast.makeText(this, "Media volume 0 — ভলিউম বাড়ান", Toast.LENGTH_LONG).show()
-            }
-
-            val seekable = try { player.isCurrentMediaItemSeekable } catch (_: Throwable) { false }
-            val src = sources.getOrNull(currentSourceIndex)
-            val rangeOk = src?.supportsRange != false
-
-            if (!seekable || !rangeOk) {
-                if (!autoTriedSeekSource) {
-                    autoTriedSeekSource = true
-                    val nextIdx = sources.indices.firstOrNull {
-                        it != currentSourceIndex && !ignoredUrls.contains(sources[it].url)
-                    }
-                    if (nextIdx != null) {
-                        Toast.makeText(
-                            this,
-                            "এই সোর্সে Skip সাপোর্ট নেই — পরের সোর্সে যাচ্ছি...",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        startSource(nextIdx)
-                        return@runOnUiThread
-                    }
-                }
-                Toast.makeText(
-                    this,
-                    "এই সোর্সে Skip/Seek সাপোর্ট নেই (Server Range সীমাবদ্ধতা)",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
+            startPlaybackBestEngine(url, typeHint, base)
         }
     }
 
@@ -2116,14 +2404,7 @@ class PlayerActivity : AppCompatActivity() {
         val badUrl = currentCandidateUrl
         if (badUrl.isNotBlank()) ignoredUrls.add(badUrl)
 
-        runOnUiThread {
-            try {
-                player.stop()
-                player.clearMediaItems()
-            } catch (_: Throwable) {}
-            player.volume = 1f
-        }
-
+        stopEngines()
         resolvedFlag.set(false)
         updateResolvingStatus("লিংক বাতিল ($reason)। পরের লিংক খোঁজা হচ্ছে...")
 
@@ -2145,7 +2426,7 @@ class PlayerActivity : AppCompatActivity() {
                 webView.bringToFront()
                 webViewVisible = true
                 webToggleBtn.text = "ওয়েবপেজ লুকান"
-                controlsOverlay.visibility = View.GONE
+                controlsRoot.visibility = View.GONE
             }
             val page = currentPageUrl
             if (page.isNotBlank()) {
@@ -2157,7 +2438,10 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        if (::player.isInitialized) player.pause()
+        try {
+            if (activeEngine == "mp" && mediaPlayer?.isPlaying == true) mediaPlayer?.pause()
+            else if (activeEngine == "exo" && player?.isPlaying == true) player?.pause()
+        } catch (_: Throwable) {}
         try { webView.onPause() } catch (_: Throwable) {}
     }
 
@@ -2169,7 +2453,7 @@ class PlayerActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         uiHandler.removeCallbacksAndMessages(null)
-        if (::player.isInitialized) player.release()
+        stopEngines()
         try {
             webView.stopLoading()
             webView.loadUrl("about:blank")
