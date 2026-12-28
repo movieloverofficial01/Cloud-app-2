@@ -36,7 +36,14 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.*
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.AudioAttributes
@@ -111,7 +118,6 @@ class PlayerActivity : AppCompatActivity() {
     private var activeEngine = "none"
     private var pendingMpStart: (() -> Unit)? = null
 
-    // Controls
     private lateinit var controlsRoot: FrameLayout
     private lateinit var topBar: LinearLayout
     private lateinit var titleMain: TextView
@@ -130,7 +136,6 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var sourceBtn: LinearLayout
     private lateinit var unlockOverlayBtn: TextView
 
-    // Sources/Subtitles panel
     private lateinit var sourcesPanel: LinearLayout
     private lateinit var sourcesListLayout: LinearLayout
     private lateinit var subtitlesListLayout: LinearLayout
@@ -139,7 +144,6 @@ class PlayerActivity : AppCompatActivity() {
     private var pendingSourceIndex = 0
     private var pendingSubtitle: SubtitleOption? = null
 
-    // Audio tracks panel
     private lateinit var audioPanel: LinearLayout
     private lateinit var audioListLayout: LinearLayout
     private lateinit var audioApplyBtn: TextView
@@ -148,7 +152,6 @@ class PlayerActivity : AppCompatActivity() {
     private var audioOptions: List<AudioOption> = emptyList()
     private var returnToSourcesAfterAudio = false
 
-    // Resolving overlay
     private lateinit var resolvingOverlay: LinearLayout
     private lateinit var resolvingText: TextView
     private lateinit var webToggleBtn: Button
@@ -312,8 +315,6 @@ class PlayerActivity : AppCompatActivity() {
         visitedUrls.add(initialUrl)
         startSource(0)
     }
-
-    // ---------------- Engines ----------------
 
     private fun createExoPlayer(): ExoPlayer {
         val trackSelector = DefaultTrackSelector(this)
@@ -590,8 +591,6 @@ class PlayerActivity : AppCompatActivity() {
         textureView.setTransform(matrix)
     }
 
-    // ---------------- Resolving Overlay ----------------
-
     private fun buildResolvingOverlay() {
         resolvingOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -630,8 +629,6 @@ class PlayerActivity : AppCompatActivity() {
         root.addView(resolvingOverlay, FrameLayout.LayoutParams(-1, -1))
     }
 
-    // ---------------- CloudStream-like Controls ----------------
-
     private fun gradientScrim(topToBottom: Boolean): GradientDrawable {
         return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, if (topToBottom) {
             intArrayOf(Color.parseColor("#B3000000"), Color.parseColor("#00000000"))
@@ -647,7 +644,6 @@ class PlayerActivity : AppCompatActivity() {
             if (!controlsLocked) setControlsVisible(!controlsVisible)
         }
 
-        // Top bar
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -692,7 +688,6 @@ class PlayerActivity : AppCompatActivity() {
 
         controlsRoot.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
-        // Center row
         centerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -728,7 +723,6 @@ class PlayerActivity : AppCompatActivity() {
 
         controlsRoot.addView(centerRow, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
 
-        // Bottom bar
         bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = gradientScrim(false)
@@ -995,8 +989,6 @@ class PlayerActivity : AppCompatActivity() {
             if (controlsLocked) unlockOverlayBtn.visibility = View.GONE
         }, 2500L)
     }
-
-    // ---------------- Sources / Subtitles Panel ----------------
 
     private fun buildSourcesPanel() {
         sourcesPanel = LinearLayout(this).apply {
@@ -1348,8 +1340,6 @@ class PlayerActivity : AppCompatActivity() {
         } catch (_: Throwable) { false }
     }
 
-    // ---------------- Audio Tracks Panel ----------------
-
     private fun buildAudioPanel() {
         audioPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1659,8 +1649,6 @@ class PlayerActivity : AppCompatActivity() {
         return "Undefined"
     }
 
-    // ---------------- Playback Control Actions ----------------
-
     private fun cycleResizeMode() {
         resizeModeIndex = (resizeModeIndex + 1) % 3
         val label = when (resizeModeIndex) {
@@ -1724,9 +1712,10 @@ class PlayerActivity : AppCompatActivity() {
         if (activeEngine == "mp") {
             val mp = mediaPlayer ?: return
             try {
-                val dur = mp.duration
-                val t = if (dur > 0) targetMs.coerceIn(0L, dur.toLong()) else targetMs.coerceAtLeast(0L)
-                mp.seekTo(t.toInt(), MediaPlayer.SEEK_CLOSEST)
+                val dur = mp.duration.toLong()
+                val t = if (dur > 0) targetMs.coerceIn(0L, dur) else targetMs.coerceAtLeast(0L)
+                // FIXED: seekTo(long, int) — first argument must be Long (no toInt())
+                mp.seekTo(t, MediaPlayer.SEEK_CLOSEST)
                 posText.text = formatTime(t)
                 if (durationMs > 0) {
                     seekBar.progress = ((t * 1000L) / durationMs).toInt().coerceIn(0, 1000)
@@ -1868,8 +1857,6 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
     }
-
-    // ---------------- Probing / WebView resolving ----------------
 
     private fun validateCandidate(url: String, baseHeaders: Map<String, String>): ProbeResult {
         if (ignoredUrls.contains(url)) return ProbeResult(false, url, "", "ignored")
