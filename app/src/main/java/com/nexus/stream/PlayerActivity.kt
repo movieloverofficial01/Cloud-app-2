@@ -16,7 +16,6 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.media.AudioManager
-import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaPlayer
 import android.net.Uri
@@ -54,7 +53,6 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.hls.HlsMediaSource
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -109,7 +107,8 @@ class PlayerActivity : AppCompatActivity() {
 
     private var player: ExoPlayer? = null
     private var mediaPlayer: MediaPlayer? = null
-    private var activeEngine = "none" // "exo" / "mp"
+    private var mpSurface: Surface? = null
+    private var activeEngine = "none"
     private var pendingMpStart: (() -> Unit)? = null
 
     // Controls
@@ -172,10 +171,9 @@ class PlayerActivity : AppCompatActivity() {
     private var resolvingActive = false
     private var resolveJob: Job? = null
     private var isUserSeeking = false
-    private var resizeModeIndex = 0 // 0=FIT, 1=FILL, 2=ZOOM
+    private var resizeModeIndex = 0
     private var lastVideoW = 0
     private var lastVideoH = 0
-    private var isBuffering = false
     private var durationMs = 0L
 
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -266,7 +264,6 @@ class PlayerActivity : AppCompatActivity() {
 
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
 
-        // MediaPlayer surface (TextureView)
         textureView = TextureView(this)
         textureView.visibility = View.GONE
         textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -281,7 +278,6 @@ class PlayerActivity : AppCompatActivity() {
         }
         root.addView(textureView, FrameLayout.LayoutParams(-1, -1))
 
-        // ExoPlayer view
         playerView = PlayerView(this).apply {
             useController = false
             setShutterBackgroundColor(Color.BLACK)
@@ -317,6 +313,8 @@ class PlayerActivity : AppCompatActivity() {
         startSource(0)
     }
 
+    // ---------------- Engines ----------------
+
     private fun createExoPlayer(): ExoPlayer {
         val trackSelector = DefaultTrackSelector(this)
         val renderersFactory = DefaultRenderersFactory(this)
@@ -336,6 +334,7 @@ class PlayerActivity : AppCompatActivity() {
             )
         } catch (_: Throwable) {}
         p.volume = 1f
+
         p.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 when (playbackState) {
@@ -376,7 +375,6 @@ class PlayerActivity : AppCompatActivity() {
                 val cause = error.cause?.message ?: error.message
                 val src = sources.getOrNull(currentSourceIndex)
                 if (src != null && activeEngine == "exo") {
-                    // Fallback to MediaPlayer for progressive video if ExoPlayer failed
                     if (src.typeHint != "m3u8" && src.typeHint != "dash") {
                         startMediaPlayer(src.url, src.headers)
                         return
@@ -386,14 +384,6 @@ class PlayerActivity : AppCompatActivity() {
             }
         })
         return p
-    }
-
-    private fun isPlayingNow(): Boolean {
-        return when (activeEngine) {
-            "mp" -> try { mediaPlayer?.isPlaying == true } catch (_: Throwable) { false }
-            "exo" -> try { player?.isPlaying == true } catch (_: Throwable) { false }
-            else -> false
-        }
     }
 
     private fun startExoPlayback(url: String, typeHint: String, headers: Map<String, String>) {
@@ -407,7 +397,7 @@ class PlayerActivity : AppCompatActivity() {
         player = p
         playerView.player = p
 
-        val dataSourceFactory = DefaultHttpDataSource.Factory()
+        val dsf = DefaultHttpDataSource.Factory()
             .setDefaultRequestProperties(headers)
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(25000)
@@ -421,13 +411,13 @@ class PlayerActivity : AppCompatActivity() {
         val mediaSource = when {
             isHls -> {
                 itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-                HlsMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
+                HlsMediaSource.Factory(dsf).createMediaSource(itemBuilder.build())
             }
             isDash -> {
                 itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
-                DashMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
+                DashMediaSource.Factory(dsf).createMediaSource(itemBuilder.build())
             }
-            else -> ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(itemBuilder.build())
+            else -> ProgressiveMediaSource.Factory(dsf).createMediaSource(itemBuilder.build())
         }
 
         p.setMediaSource(mediaSource)
@@ -450,22 +440,28 @@ class PlayerActivity : AppCompatActivity() {
                 mediaPlayer = mp
                 mp.setAudioStreamType(AudioManager.STREAM_MUSIC)
                 mp.setVolume(1f, 1f)
-                mp.setSurface(Surface(textureView.surfaceTexture))
+
+                val st = textureView.surfaceTexture
+                if (st != null) {
+                    val surf = Surface(st)
+                    mpSurface = surf
+                    mp.setSurface(surf)
+                }
 
                 val headerMap = HashMap<String, String>()
                 headers.forEach { (k, v) -> if (v.isNotBlank()) headerMap[k] = v }
 
                 mp.setDataSource(this, Uri.parse(url), headerMap)
 
-                mp.setOnPreparedListener { player ->
-                    player.start()
-                    player.setVolume(1f, 1f)
-                    durationMs = player.duration.toLong()
+                mp.setOnPreparedListener { pl ->
+                    pl.start()
+                    pl.setVolume(1f, 1f)
+                    durationMs = pl.duration.toLong()
                     setBuffering(false)
                     acceptPlayback()
                     try {
-                        val vw = player.videoWidth
-                        val vh = player.videoHeight
+                        val vw = pl.videoWidth
+                        val vh = pl.videoHeight
                         if (vw > 0 && vh > 0) {
                             lastVideoW = vw
                             lastVideoH = vh
@@ -498,7 +494,6 @@ class PlayerActivity : AppCompatActivity() {
                 }
 
                 mp.setOnErrorListener { _, what, extra ->
-                    // Fallback to ExoPlayer if MediaPlayer fails
                     val src = sources.getOrNull(currentSourceIndex)
                     if (src != null) {
                         startExoPlayback(url, src.typeHint, headers)
@@ -527,6 +522,14 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    private fun startPlaybackBestEngine(url: String, typeHint: String, headers: Map<String, String>) {
+        if (typeHint == "dash" || typeHint == "m3u8") {
+            startExoPlayback(url, typeHint, headers)
+        } else {
+            startMediaPlayer(url, headers)
+        }
+    }
+
     private fun stopEngines() {
         try {
             player?.stop()
@@ -540,8 +543,21 @@ class PlayerActivity : AppCompatActivity() {
         } catch (_: Throwable) {}
         mediaPlayer = null
 
+        try {
+            mpSurface?.release()
+        } catch (_: Throwable) {}
+        mpSurface = null
+
         activeEngine = "none"
         durationMs = 0L
+    }
+
+    private fun isPlayingNow(): Boolean {
+        return when (activeEngine) {
+            "mp" -> try { mediaPlayer?.isPlaying == true } catch (_: Throwable) { false }
+            "exo" -> try { player?.isPlaying == true } catch (_: Throwable) { false }
+            else -> false
+        }
     }
 
     private fun applyTextureTransform() {
@@ -555,17 +571,15 @@ class PlayerActivity : AppCompatActivity() {
         val matrix = Matrix()
 
         when (resizeModeIndex) {
-            0 -> { // FIT
+            0 -> {
                 if (videoRatio > viewRatio) {
                     matrix.setScale(1f, (viewRatio / videoRatio), viewW / 2f, viewH / 2f)
                 } else {
                     matrix.setScale((videoRatio / viewRatio), 1f, viewW / 2f, viewH / 2f)
                 }
             }
-            1 -> { // FILL (stretch)
-                matrix.reset()
-            }
-            2 -> { // ZOOM (center crop)
+            1 -> matrix.reset()
+            2 -> {
                 if (videoRatio > viewRatio) {
                     matrix.setScale((videoRatio / viewRatio), 1f, viewW / 2f, viewH / 2f)
                 } else {
@@ -576,7 +590,7 @@ class PlayerActivity : AppCompatActivity() {
         textureView.setTransform(matrix)
     }
 
-    // ---------------- UI: Resolving Overlay ----------------
+    // ---------------- Resolving Overlay ----------------
 
     private fun buildResolvingOverlay() {
         resolvingOverlay = LinearLayout(this).apply {
@@ -616,7 +630,7 @@ class PlayerActivity : AppCompatActivity() {
         root.addView(resolvingOverlay, FrameLayout.LayoutParams(-1, -1))
     }
 
-    // ---------------- UI: CloudStream-like Controls ----------------
+    // ---------------- CloudStream-like Controls ----------------
 
     private fun gradientScrim(topToBottom: Boolean): GradientDrawable {
         return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, if (topToBottom) {
@@ -674,12 +688,11 @@ class PlayerActivity : AppCompatActivity() {
         titleCol.addView(titleMain)
         titleCol.addView(titleSub)
         topBar.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f))
-        // balance back button
         topBar.addView(View(this), LinearLayout.LayoutParams(dp(48), dp(1)))
 
         controlsRoot.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
-        // Center controls (clean CloudStream style: no bulky circles, canvas icons)
+        // Center row
         centerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -769,32 +782,24 @@ class PlayerActivity : AppCompatActivity() {
         seekRow.addView(durText)
         bottomBar.addView(seekRow)
 
-        // Bottom action row (transparent, clean CloudStream style)
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(4), 0, 0)
         }
 
-        lockBtn = buildBottomAction("🔒", "Lock") {
-            toggleLock()
-        }
+        lockBtn = buildBottomAction("🔒", "Lock") { toggleLock() }
         actionRow.addView(lockBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
 
-        resizeBtn = buildBottomAction("⛶", "Resize") {
-            cycleResizeMode()
-        }
+        resizeBtn = buildBottomAction("⛶", "Resize") { cycleResizeMode() }
         actionRow.addView(resizeBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
 
-        sourceBtn = buildBottomAction("☰", "Source") {
-            openSourcesPanel()
-        }
+        sourceBtn = buildBottomAction("☰", "Source") { openSourcesPanel() }
         actionRow.addView(sourceBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
 
         bottomBar.addView(actionRow)
         controlsRoot.addView(bottomBar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
 
-        // Unlock hint button (when locked)
         unlockOverlayBtn = TextView(this).apply {
             text = "🔒  Unlock"
             setTextColor(Color.WHITE)
@@ -856,7 +861,6 @@ class PlayerActivity : AppCompatActivity() {
         setSize(dp(16), dp(16))
     }
 
-    // CloudStream-style clean Skip (±10s) icon
     private inner class SkipIconView(
         context: Context,
         private val forward: Boolean,
@@ -888,7 +892,6 @@ class PlayerActivity : AppCompatActivity() {
             super.onDraw(canvas)
             val cx = width / 2f
             val cy = height / 2f
-            // subtle dark halo for visibility on bright video
             canvas.drawCircle(cx, cy, dp(28).toFloat(), bgPaint)
 
             val r = dp(22).toFloat()
@@ -923,7 +926,6 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    // Crisp Canvas Play/Pause icon (no ugly font blocks)
     private inner class PlayPauseIconView(context: Context) : View(context) {
         private var playing = false
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -949,7 +951,6 @@ class PlayerActivity : AppCompatActivity() {
             canvas.drawCircle(cx, cy, dp(28).toFloat(), bgPaint)
 
             if (playing) {
-                // two clean vertical rounded bars
                 val barW = dp(7).toFloat()
                 val barH = dp(26).toFloat()
                 val gap = dp(8).toFloat()
@@ -960,7 +961,6 @@ class PlayerActivity : AppCompatActivity() {
                 canvas.drawRoundRect(rectL, dp(2).toFloat(), dp(2).toFloat(), paint)
                 canvas.drawRoundRect(rectR, dp(2).toFloat(), dp(2).toFloat(), paint)
             } else {
-                // clean rounded play triangle
                 val size = dp(24).toFloat()
                 val path = android.graphics.Path()
                 val left = cx - size * 0.42f
@@ -1152,7 +1152,6 @@ class PlayerActivity : AppCompatActivity() {
             val mp = mediaPlayer ?: return
             try {
                 if (sub == null || sub.action == "none") {
-                    // try deselect all text tracks
                     val info = mp.trackInfo
                     for ((idx, ti) in info.withIndex()) {
                         if (isTextTrack(ti)) deselectMpTrack(idx)
@@ -1231,7 +1230,6 @@ class PlayerActivity : AppCompatActivity() {
 
         subtitlesListLayout.removeAllViews()
 
-        val subs = mutableListOf<SubtitleOption>()
         val embedded = collectEmbeddedSubtitles()
         val currentSelected = embedded.firstOrNull { it.selected }
 
@@ -1239,18 +1237,8 @@ class PlayerActivity : AppCompatActivity() {
             pendingSubtitle = currentSelected ?: SubtitleOption("No Subtitles", true, "none")
         }
 
-        val noneSelected = pendingSubtitle?.action == "none"
-        val noneOption = SubtitleOption("No Subtitles", noneSelected, "none")
-        subs.add(noneOption)
+        val noneOption = SubtitleOption("No Subtitles", pendingSubtitle?.action == "none", "none")
 
-        for (e in embedded) {
-            val isSel = pendingSubtitle?.mpIndex != null && pendingSubtitle?.mpIndex == e.mpIndex ||
-                pendingSubtitle?.exoGroup != null && pendingSubtitle?.exoGroup == e.exoGroup &&
-                pendingSubtitle?.exoTrackIndex == e.exoTrackIndex
-            subs.add(e.copy(selected = isSel))
-        }
-
-        // Render "No Subtitles" first
         subtitlesListLayout.addView(TextView(this).apply {
             val isSel = pendingSubtitle?.action == "none"
             text = (if (isSel) "✓   " else "      ") + "No Subtitles"
@@ -1264,11 +1252,10 @@ class PlayerActivity : AppCompatActivity() {
             }
         })
 
-        // Embedded tracks
         for (e in embedded) {
-            val isSel = pendingSubtitle?.mpIndex == e.mpIndex && e.mpIndex != null ||
-                pendingSubtitle?.exoGroup == e.exoGroup && e.exoGroup != null &&
-                pendingSubtitle?.exoTrackIndex == e.exoTrackIndex
+            val isSel = (pendingSubtitle?.mpIndex != null && pendingSubtitle?.mpIndex == e.mpIndex) ||
+                (pendingSubtitle?.exoGroup != null && pendingSubtitle?.exoGroup == e.exoGroup &&
+                    pendingSubtitle?.exoTrackIndex == e.exoTrackIndex)
             subtitlesListLayout.addView(TextView(this).apply {
                 text = (if (isSel) "✓   " else "      ") + e.label
                 setTextColor(if (isSel) Color.WHITE else Color.parseColor("#CCCCCC"))
@@ -1282,7 +1269,6 @@ class PlayerActivity : AppCompatActivity() {
             })
         }
 
-        // Placeholders like CloudStream
         val placeholders = listOf(
             "Load from file" to "load_file",
             "Load from Internet" to "load_internet",
@@ -1319,11 +1305,9 @@ class PlayerActivity : AppCompatActivity() {
                 for ((idx, ti) in mp.trackInfo.withIndex()) {
                     if (isTextTrack(ti)) {
                         val lang = formatLanguageRaw(ti.language ?: "")
-                        val mime = try { ti.format?.getString(MediaFormat.KEY_MIME) ?: "" } catch (_: Throwable) { "" }
-                        val label = lang.ifBlank { "Subtitle" }
                         list.add(
                             SubtitleOption(
-                                label = label,
+                                label = lang.ifBlank { "Subtitle" },
                                 selected = false,
                                 action = "track",
                                 mpIndex = idx
@@ -1360,7 +1344,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun isTextTrack(ti: MediaPlayer.TrackInfo): Boolean {
         return try {
             ti.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT ||
-                ti.trackType == 4 // MEDIA_TRACK_TYPE_SUBTITLE
+                ti.trackType == 4
         } catch (_: Throwable) { false }
     }
 
@@ -1468,12 +1452,10 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun collectCurrentAudioTracks() {
-        if (activeEngine == "mp") {
-            collectMpAudioTracks()
-        } else if (activeEngine == "exo") {
-            collectExoAudioTracks()
-        } else {
-            audioOptions = emptyList()
+        when (activeEngine) {
+            "mp" -> collectMpAudioTracks()
+            "exo" -> collectExoAudioTracks()
+            else -> audioOptions = emptyList()
         }
     }
 
@@ -1483,17 +1465,10 @@ class PlayerActivity : AppCompatActivity() {
         try {
             for ((idx, ti) in mp.trackInfo.withIndex()) {
                 if (ti.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) {
-                    val langRaw = ti.language ?: ""
                     val mime = try { ti.format?.getString(MediaFormat.KEY_MIME) ?: "" } catch (_: Throwable) { "" }
                     val channels = try { ti.format?.getInteger(MediaFormat.KEY_CHANNEL_COUNT) ?: 0 } catch (_: Throwable) { 0 }
-                    val label = buildAudioLabel(langRaw, channels, mime)
-                    list.add(
-                        AudioOption(
-                            label = label,
-                            selected = list.isEmpty(),
-                            mpIndex = idx
-                        )
-                    )
+                    val label = buildAudioLabel(ti.language ?: "", channels, mime)
+                    list.add(AudioOption(label, list.isEmpty(), mpIndex = idx))
                 }
             }
         } catch (_: Throwable) {}
@@ -1509,14 +1484,7 @@ class PlayerActivity : AppCompatActivity() {
                     for (i in 0 until g.length) {
                         val f = g.getTrackFormat(i)
                         val label = buildAudioLabel(f.language ?: "", f.channelCount, f.sampleMimeType ?: "")
-                        list.add(
-                            AudioOption(
-                                label = label,
-                                selected = g.isTrackSelected(i),
-                                exoGroup = g,
-                                exoTrackIndex = i
-                            )
-                        )
+                        list.add(AudioOption(label, g.isTrackSelected(i), exoGroup = g, exoTrackIndex = i))
                     }
                 }
             }
@@ -1564,9 +1532,7 @@ class PlayerActivity : AppCompatActivity() {
             val mp = mediaPlayer
             if (mp != null && opt.mpIndex != null) {
                 val wasPlaying = try { mp.isPlaying } catch (_: Throwable) { true }
-                try {
-                    if (wasPlaying) mp.pause()
-                } catch (_: Throwable) {}
+                try { if (wasPlaying) mp.pause() } catch (_: Throwable) {}
                 val ok = selectMpTrack(opt.mpIndex)
                 try {
                     mp.setVolume(1f, 1f)
@@ -1574,7 +1540,7 @@ class PlayerActivity : AppCompatActivity() {
                 } catch (_: Throwable) {}
                 Toast.makeText(
                     this,
-                    if (ok) "Audio: ${opt.label}" else "Audio track switch ব্যর্থ — 기본 ট্র্যাক চলছে",
+                    if (ok) "Audio: ${opt.label}" else "Audio switch ব্যর্থ",
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -1591,7 +1557,6 @@ class PlayerActivity : AppCompatActivity() {
                 } catch (_: Throwable) {}
             }
         }
-
         closeAudioPanel()
     }
 
@@ -1604,9 +1569,7 @@ class PlayerActivity : AppCompatActivity() {
             true
         } catch (_: Throwable) {
             try {
-                val m = mp.javaClass.getMethod("selectTrack", Int::class.javaPrimitiveType)
-                m.isAccessible = true
-                m.invoke(mp, index)
+                mp.selectTrack(index)
                 true
             } catch (_: Throwable) { false }
         }
@@ -1619,7 +1582,12 @@ class PlayerActivity : AppCompatActivity() {
             m.isAccessible = true
             m.invoke(mp, index)
             true
-        } catch (_: Throwable) { false }
+        } catch (_: Throwable) {
+            try {
+                mp.deselectTrack(index)
+                true
+            } catch (_: Throwable) { false }
+        }
     }
 
     private fun buildAudioLabel(langRaw: String, channels: Int, mime: String): String {
@@ -1691,7 +1659,7 @@ class PlayerActivity : AppCompatActivity() {
         return "Undefined"
     }
 
-    // ---------------- Engine Controls ----------------
+    // ---------------- Playback Control Actions ----------------
 
     private fun cycleResizeMode() {
         resizeModeIndex = (resizeModeIndex + 1) % 3
@@ -1730,9 +1698,7 @@ class PlayerActivity : AppCompatActivity() {
         } else if (activeEngine == "exo") {
             val p = player ?: return
             try {
-                if (p.isPlaying) {
-                    p.pause()
-                } else {
+                if (p.isPlaying) p.pause() else {
                     p.play()
                     p.volume = 1f
                 }
@@ -1742,9 +1708,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun seekBy(deltaMs: Long) {
-        val current = currentPositionMs()
-        val target = (current + deltaMs).coerceAtLeast(0L)
-        seekTo(target)
+        seekTo((currentPositionMs() + deltaMs).coerceAtLeast(0L))
         scheduleHideControls()
     }
 
@@ -1817,7 +1781,6 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun setBuffering(buffering: Boolean) {
-        isBuffering = buffering
         runOnUiThread {
             centerSpinner.visibility = if (buffering) View.VISIBLE else View.GONE
             playPauseBtn.visibility = if (buffering) View.GONE else View.VISIBLE
@@ -1850,7 +1813,6 @@ class PlayerActivity : AppCompatActivity() {
             playPauseBtn.visibility = View.VISIBLE
             if (!controlsLocked) setControlsVisible(true)
 
-            // Media volume check
             try {
                 val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
                 if (am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
@@ -1904,15 +1866,6 @@ class PlayerActivity : AppCompatActivity() {
                 nextHeaders["Referer"] = pageUrl
                 startWebViewResolve(pageUrl, nextHeaders)
             }
-        }
-    }
-
-    private fun startPlaybackBestEngine(url: String, typeHint: String, headers: Map<String, String>) {
-        // DASH always ExoPlayer. HLS -> ExoPlayer. Direct MKV/MP4 -> MediaPlayer first (for E-AC3/DTS sound & seek)
-        if (typeHint == "dash" || typeHint == "m3u8") {
-            startExoPlayback(url, typeHint, headers)
-        } else {
-            startMediaPlayer(url, headers)
         }
     }
 
@@ -2187,12 +2140,12 @@ class PlayerActivity : AppCompatActivity() {
                 currentPageUrl = page
                 visitedUrls.add(page)
                 updateResolvingStatus("পেজ লোড হয়েছে: ${hostOf(page)} — লিংক খোঁজা হচ্ছে...")
-                view?.postDelayed({ autoClickAndExtract(page, 0) }, 1200)
-                view?.postDelayed({ extractFromWebView(page) }, 2200)
-                view?.postDelayed({ autoClickAndExtract(page, 1) }, 4000)
-                view?.postDelayed({ extractFromWebView(page) }, 5200)
-                view?.postDelayed({ autoClickAndExtract(page, 2) }, 7600)
-                view?.postDelayed({ extractFromWebView(page) }, 9800)
+                view?.postDelayed({ autoClickAndExtract(page, 0) }, 1200L)
+                view?.postDelayed({ extractFromWebView(page) }, 2200L)
+                view?.postDelayed({ autoClickAndExtract(page, 1) }, 4000L)
+                view?.postDelayed({ extractFromWebView(page) }, 5200L)
+                view?.postDelayed({ autoClickAndExtract(page, 2) }, 7600L)
+                view?.postDelayed({ extractFromWebView(page) }, 9800L)
             }
         }
     }
@@ -2363,8 +2316,8 @@ class PlayerActivity : AppCompatActivity() {
             val r = res?.replace("\"", "") ?: ""
             if (r.startsWith("clicked:")) {
                 updateResolvingStatus("বাটন ক্লিক: ${r.take(35)} — অপেক্ষা...")
-                webView.postDelayed({ extractFromWebView(pageUrl) }, 2000)
-                webView.postDelayed({ autoClickAndExtract(pageUrl, step + 1) }, 4000)
+                webView.postDelayed({ extractFromWebView(pageUrl) }, 2000L)
+                webView.postDelayed({ autoClickAndExtract(pageUrl, step + 1) }, 4000L)
             } else {
                 extractFromWebView(pageUrl)
             }
