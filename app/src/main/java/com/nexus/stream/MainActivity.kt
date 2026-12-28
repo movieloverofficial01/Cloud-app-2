@@ -24,6 +24,7 @@ import java.util.Collections
 
 class MainActivity : AppCompatActivity() {
     private lateinit var pm: PluginManager
+    private lateinit var stremio: StremioManager
     private lateinit var contentContainer: FrameLayout
     private lateinit var bottomNav: LinearLayout
     private lateinit var searchAdapter: SearchAdapter
@@ -58,11 +59,11 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         pm = (application as App).pluginManager
+        stremio = StremioManager(this)
         pm.attachActivity(this)
         pm.onUpdate = { runOnUiThread { render() } }
 
         searchAdapter = SearchAdapter()
-        searchAdapter.onClick = { item -> onResultClick(item) }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -146,8 +147,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, dp(12), 0)
         })
         header.addView(TextView(this).apply {
-            text = "Extensions"
-            textSize = 24f
+            text = "Extensions & Addons"
+            textSize = 22f
             setTextColor(Color.WHITE)
             setTypeface(null, Typeface.BOLD)
         }, LinearLayout.LayoutParams(0, -2, 1f))
@@ -169,17 +170,88 @@ class MainActivity : AppCompatActivity() {
 
         val scroll = ScrollView(this)
         val listLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        // Stremio Addons section
+        listLayout.addView(TextView(this).apply {
+            text = "Stremio Addons"
+            setTextColor(Color.parseColor("#4B7BFF"))
+            textSize = 16f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(8), 0, dp(6))
+        })
+
+        listLayout.addView(Button(this).apply {
+            text = "+ Add Stremio Addon (manifest.json)"
+            setTextColor(Color.WHITE)
+            background = bg(Color.parseColor("#1E2A4A"), 16)
+            setOnClickListener { showAddStremioDialog() }
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+
+        if (stremio.addons.isEmpty()) {
+            listLayout.addView(TextView(this).apply {
+                text = "কোনো Stremio addon নেই। উপরে + চেপে Cinemeta বা Torrentio manifest.json যোগ করুন।"
+                setTextColor(Color.GRAY)
+                textSize = 12f
+                setPadding(dp(4), dp(4), dp(4), dp(12))
+            })
+        }
+
+        for (addon in stremio.addons) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(6), dp(10), dp(6), dp(10))
+            }
+            val icon = ImageView(this)
+            ImageUtils.load(addon.logo, addon.name, icon)
+            row.addView(icon, LinearLayout.LayoutParams(dp(42), dp(42)).apply { rightMargin = dp(12) })
+
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(TextView(this).apply {
+                text = addon.name
+                setTextColor(Color.WHITE)
+                textSize = 16f
+            })
+            col.addView(TextView(this).apply {
+                text = addon.description.ifBlank { addon.baseUrl }
+                setTextColor(Color.parseColor("#999999"))
+                textSize = 11f
+                maxLines = 1
+            })
+            row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+
+            row.addView(TextView(this).apply {
+                text = "🗑"
+                textSize = 20f
+                setTextColor(Color.WHITE)
+                setPadding(dp(12), dp(6), dp(6), dp(6))
+                setOnClickListener {
+                    stremio.deleteAddon(addon.manifestUrl)
+                    render()
+                }
+            })
+            listLayout.addView(row)
+        }
+
+        listLayout.addView(TextView(this).apply {
+            text = "CloudStream Repositories"
+            setTextColor(Color.parseColor("#7CFC00"))
+            textSize = 16f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(18), 0, dp(6))
+        })
+
         val filteredRepos = pm.repos.filter {
             globalExtQuery.isBlank() || it.name.contains(globalExtQuery, true) || it.description.contains(globalExtQuery, true)
         }
         for (repo in filteredRepos) listLayout.addView(buildRepoRow(repo))
 
         listLayout.addView(Button(this).apply {
-            text = "+ Add repository"
+            text = "+ Add CloudStream repository"
             setTextColor(Color.WHITE)
             background = bg(Color.parseColor("#1E1E1E"), 16)
             setOnClickListener { showAddRepoDialog() }
-        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
 
         scroll.addView(listLayout)
         container.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -224,6 +296,33 @@ class MainActivity : AppCompatActivity() {
             })
         }
         contentContainer.addView(container, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun showAddStremioDialog() {
+        val input = EditText(this).apply {
+            hint = "https://v3-cinemeta.strem.io/manifest.json"
+            setHintTextColor(Color.GRAY)
+            setTextColor(Color.WHITE)
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Add Stremio Addon")
+            .setMessage("যেমন: https://v3-cinemeta.strem.io/manifest.json অথবা https://torrentio.strem.fun/manifest.json")
+            .setView(input)
+            .setPositiveButton("Add") { _, _ ->
+                val u = input.text.toString().trim()
+                if (u.isNotEmpty()) {
+                    statusText = "Adding Stremio addon..."
+                    render()
+                    lifecycleScope.launch {
+                        val ok = stremio.addAddon(u)
+                        statusText = if (ok) "Stremio addon added" else "Failed to add Stremio addon"
+                        render()
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun buildRepoRow(repo: RepoInfo): View {
@@ -470,12 +569,12 @@ class MainActivity : AppCompatActivity() {
             setTypeface(null, Typeface.BOLD)
         })
         box.addView(TextView(this).apply {
-            text = "Installed APIs: ${pm.apiCount()} ${if (pm.apiNames().isNotEmpty()) "-> " + pm.apiNames().joinToString(", ") else ""}"
+            text = "CloudStream APIs: ${pm.apiCount()} | Stremio Addons: ${stremio.addons.size}"
             setTextColor(Color.parseColor("#7CFC00"))
             setPadding(0, dp(12), 0, dp(12))
         })
         box.addView(Button(this).apply {
-            text = "Go to Extensions"
+            text = "Go to Extensions & Addons"
             setOnClickListener { currentTab = "ext"; render() }
         })
         box.addView(Button(this).apply {
@@ -493,11 +592,8 @@ class MainActivity : AppCompatActivity() {
 
         val apiStatus = TextView(this).apply {
             val names = pm.apiNames()
-            text = if (names.isEmpty())
-                "⚠ APIs: 0 — আগে Extensions থেকে Movie প্লাগিন Download করুন"
-            else
-                "✅ APIs (${names.size}): ${names.joinToString(", ")}"
-            setTextColor(if (names.isEmpty()) Color.parseColor("#FF5555") else Color.parseColor("#7CFC00"))
+            text = "CloudStream APIs: ${names.size} | Stremio Addons: ${stremio.addons.size}"
+            setTextColor(Color.parseColor("#7CFC00"))
             textSize = 12f
             setPadding(dp(4), 0, dp(4), dp(8))
         }
@@ -571,25 +667,108 @@ class MainActivity : AppCompatActivity() {
 
     private fun doSearch(q: String) {
         searchAdapter.clear()
-        val count = pm.apiCount()
-        if (count == 0) {
-            Toast.makeText(this, "API লোড নেই! আগে Extensions → Movie থেকে প্লাগিন Download করুন", Toast.LENGTH_LONG).show()
+        val csCount = pm.apiCount()
+        val strCount = stremio.addons.size
+        if (csCount == 0 && strCount == 0) {
+            Toast.makeText(this, "কোনো API বা Stremio addon নেই! আগে Extensions থেকে যোগ করুন", Toast.LENGTH_LONG).show()
             render()
             return
         }
-        Toast.makeText(this, "Searching $count APIs...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Searching CloudStream ($csCount) + Stremio ($strCount)...", Toast.LENGTH_SHORT).show()
         lifecycleScope.launch {
-            val results = withContext(Dispatchers.IO) { pm.searchAll(q) }
-            searchAdapter.setAll(results)
-            if (results.isEmpty()) {
+            val csResults = withContext(Dispatchers.IO) { pm.searchAll(q) }
+            val strResults = withContext(Dispatchers.IO) { stremio.searchMeta(q) }
+
+            val unified = mutableListOf<SearchItem>()
+
+            for (item in csResults) {
+                unified.add(
+                    SearchItem(
+                        title = item.name,
+                        subtitle = "CloudStream • ${item.apiName ?: "API"}",
+                        badge = "☁️",
+                        onClick = { onResultClick(item) }
+                    )
+                )
+            }
+
+            for (meta in strResults) {
+                unified.add(
+                    SearchItem(
+                        title = meta.name,
+                        subtitle = "Stremio • ${meta.addonName} • ${meta.type}",
+                        badge = "🎬",
+                        onClick = { onStremioMetaClick(meta) }
+                    )
+                )
+            }
+
+            searchAdapter.setAll(unified)
+            if (unified.isEmpty()) {
                 val errs = pm.errors().takeLast(3).joinToString("\n")
                 Toast.makeText(
                     this@MainActivity,
-                    if (errs.isNotBlank()) "ফলাফল নেই। Error:\n$errs" else "ফলাফল নেই (সাইটে '$q' পাওয়া যায়নি)",
+                    if (errs.isNotBlank()) "ফলাফল নেই। Error:\n$errs" else "ফলাফল নেই (সাইট/অ্যাডনে '$q' পাওয়া যায়নি)",
                     Toast.LENGTH_LONG
                 ).show()
-                render()
             }
+        }
+    }
+
+    private fun onStremioMetaClick(meta: StremioMeta) {
+        lifecycleScope.launch {
+            Toast.makeText(this@MainActivity, "Loading Stremio streams...", Toast.LENGTH_SHORT).show()
+            val streams = withContext(Dispatchers.IO) { stremio.getStreams(meta.type, meta.id) }
+            if (streams.isEmpty()) {
+                Toast.makeText(this@MainActivity, "কোনো Stremio stream পাওয়া যায়নি", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+
+            val labels = streams.map { s ->
+                buildString {
+                    if (s.addonName.isNotBlank()) append("[${s.addonName}] ")
+                    if (s.name.isNotBlank()) append(s.name)
+                    if (s.title.isNotBlank()) {
+                        if (isNotEmpty()) append(" - ")
+                        append(s.title.replace('\n', ' ').take(60))
+                    }
+                }.ifBlank { "Stream" }
+            }.toTypedArray()
+
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("Stremio Streams: ${meta.name}")
+                .setItems(labels) { _, which ->
+                    val s = streams[which]
+                    val targetUrl = s.url ?: s.externalUrl
+                    if (targetUrl.isNullOrBlank()) {
+                        Toast.makeText(this@MainActivity, "এই স্ট্রিমে সরাসরি লিংক নেই", Toast.LENGTH_SHORT).show()
+                        return@setItems
+                    }
+                    val sourceName = listOfNotNull(
+                        meta.name.takeIf { it.isNotBlank() },
+                        s.addonName.takeIf { it.isNotBlank() },
+                        s.name.takeIf { it.isNotBlank() }
+                    ).joinToString(" • ")
+
+                    val hint = when {
+                        targetUrl.lowercase().contains(".m3u8") -> "m3u8"
+                        targetUrl.lowercase().contains(".mpd") -> "dash"
+                        else -> "video"
+                    }
+
+                    startActivity(Intent(this@MainActivity, PlayerActivity::class.java).apply {
+                        putExtra("url", targetUrl)
+                        putExtra("typeHint", hint)
+                        putExtra("title", meta.name)
+                        putStringArrayListExtra("sourceUrls", arrayListOf(targetUrl))
+                        putStringArrayListExtra("sourceNames", arrayListOf(sourceName))
+                        putStringArrayListExtra("sourceReferers", arrayListOf(""))
+                        putStringArrayListExtra("sourceHints", arrayListOf(hint))
+                        putExtra("sourceHeadersList", arrayListOf(HashMap<String, String>()))
+                    })
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
         }
     }
 
@@ -653,8 +832,6 @@ class MainActivity : AppCompatActivity() {
     private fun cleanSourceLabel(l: PlayableLink): String {
         val nm = l.name.trim()
         val src = l.source.trim()
-
-        // আসল সোর্সের নাম (যেমন "(BDIX) Circle FTP [Domain]") name-এ থাকে
         if (nm.isNotBlank() && (nm.contains("[") || nm.contains("(") || !nm.equals(src, true))) {
             return nm
         }
